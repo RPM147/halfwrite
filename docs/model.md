@@ -12,6 +12,8 @@ This document defines exactly which disk states halfwrite tests. The implementat
 | metadata (change directory entries) | `Link` (create a file or directory), `Unlink` (remove a file or directory), `Rename` |
 | barriers | `SyncFile`, `SyncDir`, `SyncAll` |
 
+`run` may use several threads. Each operation and its record are one indivisible step, so the numbering is the order in which the operations really took effect. Only this observed order is examined, not other orders in which the threads could have run. All threads that `run` started or that changed files must have finished when it returns, otherwise the result is inconclusive.
+
 Data that is still in a Python buffer has not reached the operating system, so it is not an operation until it is flushed.
 
 ## Model `kill`: the process dies, the system survives
@@ -62,6 +64,7 @@ If there are more distinct states than `max_states` and none of those examined f
 
 - **Not every possible reordering.** Several independent holes in one file are not combined, and a write is torn at two points at most. Finding no failure is strong evidence, not a proof.
 - **Hardware that lies.** `fsync` is assumed to work. On macOS `os.fsync` does not flush the drive cache; `fcntl.F_FULLFSYNC` does.
+- **Other thread interleavings** than the one observed.
 - Permissions, timestamps and extended attributes.
 - Filesystems without metadata ordering, such as FAT and ext2.
 - A second crash during recovery.

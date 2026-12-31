@@ -70,7 +70,16 @@ The functions must be ordinary functions. For async code, call `asyncio.run(...)
 
 - **Pass**: every state was checked. The returned report says how many.
 - **`CrashSafetyError`**: a state broke the check. The report shows the simplest one, or the first one found if there are too many states to check all of them. Its files are kept so you can look at them.
-- **`InconclusiveError`**: halfwrite cannot tell, so the test does not pass. This happens when files were changed in a way it cannot follow (`sqlite3`, C extensions, `ctypes`, subprocesses, other threads, links, `mmap`), or when there are too many states. Every recording ends with a comparison of the recorded operations with the real directory, so changes made behind its back are noticed if they leave a trace. A C extension that changes a file and restores it before `run` returns is not.
+- **`InconclusiveError`**: halfwrite cannot tell, so the test does not pass. This happens when files were changed in a way it cannot follow (`sqlite3`, C extensions, `ctypes`, subprocesses, links, `mmap`), or when there are too many states. Every recording ends with a comparison of the recorded operations with the real directory, so changes made behind its back are noticed if they leave a trace. A C extension that changes a file and restores it before `run` returns is not.
+
+### Threads and asyncio
+
+Files may be saved from worker threads: `threading.Thread`, `ThreadPoolExecutor`, `asyncio.to_thread`. Two rules:
+
+- **Everything must be finished when `run` returns.** Join threads and shut executors down inside `run` (`with ThreadPoolExecutor() as pool:`; `asyncio.run` does it for you). A thread that is still alive could write later, so the result is an `InconclusiveError`. This also applies to a global executor whose idle workers have touched the files.
+- **Only the order that happened is tested.** Your threads run once, and halfwrite tests crashes in the order of file operations it observed. It does not search for other interleavings, so a pass says nothing about race conditions. The report mentions it if more than one thread was involved.
+
+### Too many states
 
 If you get a `StateLimitError`, save less data in the test. The number of states grows with the number of unsynced writes: Python writes a large file in many blocks. The worst cases, in which everything that was not synced is lost, are checked first, so broken code is usually found even when the limit is reached.
 

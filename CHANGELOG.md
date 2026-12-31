@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- Files may be saved from worker threads: `threading.Thread`, `ThreadPoolExecutor`, `asyncio.to_thread`. The observed order of operations is tested. Threads that are still alive when `run` returns make the result inconclusive.
+- Reports say how many threads were involved, if more than one.
+
 ## 0.2.0
 
 - Fixed a false pass: a `check` that is an `async def` or a generator never ran, and the test passed. This is now an `InconclusiveError`, for `run`, `setup` and `check_done` too.
