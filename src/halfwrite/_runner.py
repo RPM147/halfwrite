@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import os
 import shutil
 import tempfile
@@ -43,12 +44,38 @@ def _materialise(parent: Path, tree: Tree) -> Path:
     return root
 
 
+def _deferred(result: object) -> bool:
+    return inspect.isawaitable(result) or inspect.isgenerator(result) or inspect.isasyncgen(result)
+
+
+def _require_sync(result: object, name: str) -> None:
+    __tracebackhide__ = True
+    if not _deferred(result):
+        return
+    error = InconclusiveError(
+        f"{name} returned an awaitable or generator; its body did not run to completion. "
+        "Use asyncio.run(...) inside a normal function or consume the generator there."
+    )
+    if inspect.iscoroutine(result) or inspect.isgenerator(result):
+        try:
+            result.close()
+        except Exception as exc:
+            raise error from exc
+    raise error
+
+
 def _failure(parent: Path, tree: Tree, callback: Callback, name: str) -> Exception | None:
     __tracebackhide__ = True
     root = _materialise(parent, tree)
     try:
-        if callback(root) is False:
+        result = callback(root)
+        _require_sync(result, name)
+        cls = type(result)
+        numpy_bool = cls.__module__ == "numpy" and cls.__name__ in ("bool_", "bool")
+        if result is False or (numpy_bool and not result):
             return AssertionError(f"{name} returned False")
+    except InconclusiveError:
+        raise
     except Exception as exc:
         return exc
     finally:
@@ -75,8 +102,20 @@ def check_crash_safety(
         root = parent / "work"
         root.mkdir()
         if setup is not None:
-            setup(root)
-        recording = record(root, run)
+            _require_sync(setup(root), "setup")
+        deferred: object = None
+
+        def capture(path: Path) -> None:
+            nonlocal deferred
+            result = run(path)
+            if _deferred(result):
+                deferred = result
+
+        try:
+            recording = record(root, capture)
+        finally:
+            # Closing a suspended generator can itself execute user code.
+            _require_sync(deferred, "run")
         n = len(recording.ops)
         if not n:
             raise InconclusiveError("run changed nothing below root")
@@ -123,7 +162,9 @@ def check_crash_safety(
         if check_done is not None:
             # Recovery in check may have changed the files, so start fresh.
             witnesses = [s.done_witness for s in enumeration.states if s.done_witness is not None]
-            for witness in sorted(witnesses, key=CrashState.rank):
+            if enumeration.complete:
+                witnesses.sort(key=CrashState.rank)
+            for witness in witnesses:
                 verify(witness, check_done, "check_done")
 
         if not enumeration.complete:

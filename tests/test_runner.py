@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
+from collections.abc import AsyncIterator, Iterator
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -125,6 +128,87 @@ def test_zero_operations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("name", ["setup", "run", "check", "check_done"])
+def test_async_callback(tmp_path: Path, name: str) -> None:
+    async def body(root: Path) -> None:
+        pytest.fail("must not run")
+
+    callbacks = {"run": lambda root: (root / "f").touch(), "check": _pass}
+    callbacks[name] = partial(body)
+    with pytest.raises(InconclusiveError, match=rf"{name}.*body.*asyncio.run"):
+        check_crash_safety(**callbacks, workdir=tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_run_generator_closed_after_recording(tmp_path: Path) -> None:
+    original = os.write
+    closed: list[bool] = []
+
+    def generate() -> Iterator[int]:
+        try:
+            yield 1
+        finally:
+            closed.append(os.write is original)
+
+    result = generate()
+
+    def run(root: Path) -> Iterator[int]:
+        (root / "f").touch()
+        next(result)
+        return result
+
+    with pytest.raises(InconclusiveError, match="run.*body"):
+        check_crash_safety(run, _pass, workdir=tmp_path)
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_generator_only_on_crash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asynchronous: bool) -> None:
+    _stub(monkeypatch)
+
+    def generate() -> Iterator[int]:
+        yield 1
+
+    async def stream() -> AsyncIterator[int]:
+        yield 1
+
+    def check(root: Path) -> object:
+        if _read(root):
+            return None
+        return stream() if asynchronous else generate()
+
+    with pytest.raises(InconclusiveError, match="check.*body.*asyncio.run"):
+        check_crash_safety(_pass, check, workdir=tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("task", [False, True])
+def test_pending_future_is_left_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task: bool) -> None:
+    _stub(monkeypatch)
+    with asyncio.Runner() as runner:
+        loop = runner.get_loop()
+        future = loop.create_task(asyncio.sleep(0)) if task else loop.create_future()
+        with pytest.raises(InconclusiveError, match="check_done"):
+            check_crash_safety(_pass, _pass, check_done=lambda root: future, workdir=tmp_path)
+        assert not future.done()
+        if task:
+            loop.run_until_complete(future)
+
+
+@pytest.mark.parametrize("name", ["bool_", "bool"])
+def test_numpy_boolean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    _stub(monkeypatch)
+    scalar = type(name, (int,), {"__module__": "numpy"})
+    with pytest.raises(CrashSafetyError, match="check returned False"):
+        check_crash_safety(_pass, lambda root: scalar(bool(_read(root))), workdir=tmp_path)
+
+
+@pytest.mark.parametrize("value", [{}, "", 0, None])
+def test_falsy_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: object) -> None:
+    _stub(monkeypatch)
+    check_crash_safety(_pass, lambda root: value, workdir=tmp_path)
+
+
 def test_failure_keeps_pristine_state_even_when_incomplete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -153,6 +237,26 @@ def test_state_limit_never_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     with pytest.raises(StateLimitError, match="less data.*max_states"):
         check_crash_safety(_pass, _pass, max_states=1, workdir=tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+def test_many_blocks_lost_before_limit(tmp_path: Path) -> None:
+    def save(root: Path) -> None:
+        with (root / "tmp").open("wb", buffering=0) as stream:
+            for _ in range(32):
+                stream.write(b"payload")
+        os.replace(root / "tmp", root / "f")
+
+    with pytest.raises(CrashSafetyError) as caught:
+        check_crash_safety(
+            save,
+            lambda root: bool(_read(root)),
+            setup=lambda root: (root / "f").write_bytes(b"old"),
+            max_states=75,
+            workdir=tmp_path,
+        )
+    state = vars(caught.value)["state"]
+    assert state.tree == {"f": b""} and state.crash_after == 34
+    assert state.lost == dict.fromkeys(range(2, 34), "lost")
 
 
 def test_disk_failure_is_inconclusive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

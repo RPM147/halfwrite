@@ -10,7 +10,7 @@ def test_fixture_in_pytest(pytester: pytest.Pytester) -> None:
         """
         import inspect
         import pytest
-        from halfwrite import InvalidCheckError, check_crash_safety
+        from halfwrite import InconclusiveError, InvalidCheckError, check_crash_safety
 
         def setup(root):
             (root / "f").write_bytes(b"old")
@@ -40,6 +40,12 @@ def test_fixture_in_pytest(pytester: pytest.Pytester) -> None:
             with pytest.raises(InvalidCheckError, match="baseline"):
                 crash_safety(run, lambda root: pytest.fail("baseline"), setup=setup)
 
+        def test_async(crash_safety):
+            async def check(root):
+                return False
+            with pytest.raises(InconclusiveError, match="check.*asyncio.run"):
+                crash_safety(run, check, setup=setup)
+
         def test_failure(crash_safety):
             def check(root):
                 if not (root / "f").read_bytes():
@@ -54,7 +60,7 @@ def test_fixture_in_pytest(pytester: pytest.Pytester) -> None:
         """
     )
     result = pytester.runpytest_subprocess("-q", "--tb=long")
-    result.assert_outcomes(passed=2, skipped=1, failed=2)
+    result.assert_outcomes(passed=3, skipped=1, failed=2)
     output = result.stdout.str()
     assert "unexpected empty file" in output and "not durable" in output
     assert "process kill after step" in output and "power loss after step" in output
