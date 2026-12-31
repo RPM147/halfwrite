@@ -310,6 +310,8 @@ def test_early_losses_for_each_layout_and_file(durable: bool) -> None:
             (bytes(4), bytes(4), [1, 2, 4, 5], "size only"),
             (b"", b"CCDD", [1, 2], "lost"),
             (b"AABB", b"", [4, 5], "lost"),
+            (bytes(4), b"CCDD", [1, 2], "size only"),
+            (b"AABB", bytes(4), [4, 5], "size only"),
         ]:
             state = next(s for s in result.states if s.tree == {name: a, "b": b})
             if name == "a" and durable:

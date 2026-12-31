@@ -282,22 +282,20 @@ def _extremes(
                 yield CrashState("power", k, eligible, tree, metadata.copy())
             continue
 
-        for contents, reason in ((disk.durable, "lost"), (sizes, "size only")):
-            outcome = tree.copy()
-            lost = metadata.copy()
-            for path, node in pending.items():
-                outcome[path] = contents[node]
-                for i, op in disk.pending[node]:
-                    if reason == "lost" or isinstance(op, Write):
-                        lost[i] = reason
-            yield CrashState("power", k, eligible, outcome, lost)
-
+        # Every pending file damaged, then each one alone.
+        groups = [pending]
         if len(pending) > 1:
-            for path, node in pending.items():
-                if metadata or disk.durable[node] != tree[path]:
-                    lost = metadata.copy()
-                    lost.update((i, "lost") for i, _ in disk.pending[node])
-                    yield CrashState("power", k, eligible, {**tree, path: disk.durable[node]}, lost)
+            groups += [{path: node} for path, node in pending.items()]
+        for group in groups:
+            for contents, reason in ((disk.durable, "lost"), (sizes, "size only")):
+                outcome = tree.copy()
+                lost = metadata.copy()
+                for path, node in group.items():
+                    outcome[path] = contents[node]
+                    for i, op in disk.pending[node]:
+                        if reason == "lost" or isinstance(op, Write):
+                            lost[i] = reason
+                yield CrashState("power", k, eligible, outcome, lost)
 
 
 def _power(disk: _Disk, k: int, done: bool, durable: bool, limit: int, single: bool) -> Iterator[CrashState]:
