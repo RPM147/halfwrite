@@ -229,6 +229,130 @@ def test_failed_operations(tmp_path: Path) -> None:
     assert not record(tmp_path, run).ops
 
 
+def test_caught_invalid_open(tmp_path: Path) -> None:
+    (tmp_path / "file").touch()
+
+    def run(root: Path) -> None:
+        with pytest.raises(ValueError):
+            open(-1, "wb")
+        with pytest.raises(ValueError):
+            open(root / "nul\0byte", "wb")
+        with pytest.raises(OSError):
+            open(root / "file/child", "wb")
+        if os.name == "nt":
+            with pytest.raises(OSError):
+                open(root / "bad?name", "wb")
+
+    assert not record(tmp_path, run).ops
+
+
+def test_failed_unresolved_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    existing = tmp_path / "inaccessible"
+    existing.touch()
+    original = _recorder._stored
+
+    def fail(path: Path) -> Path:
+        if path in (existing, tmp_path / "missing"):
+            raise PermissionError("no access to resolve path")
+        return original(path)
+
+    monkeypatch.setattr(_recorder, "_stored", fail)
+
+    def run(root: Path) -> None:
+        missing = root / "missing"
+        with pytest.raises(FileExistsError):
+            open(existing, "xb")
+        with pytest.raises(FileExistsError):
+            os.open(existing, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        with pytest.raises(FileExistsError):
+            os.mkdir(existing)
+        with pytest.raises(FileNotFoundError):
+            os.unlink(missing)
+        with pytest.raises(FileNotFoundError):
+            os.replace(missing, existing)
+        with pytest.raises(FileNotFoundError):
+            os.truncate(missing, 1)
+
+    assert not record(tmp_path, run).ops
+    with pytest.raises(UnsupportedOperationError, match="os.truncate.*inaccessible"):
+        record(tmp_path, lambda root: os.truncate(existing, 0))
+
+    # A bypass gives the audit hook no way to observe success or failure.
+    bypass = os.unlink
+
+    def bypass_wrapper(root: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            bypass(root / "missing")
+
+    with pytest.raises(UnsupportedOperationError, match="os.remove.*missing"):
+        record(tmp_path, bypass_wrapper)
+
+
+@_posix
+def test_failed_dir_fd(tmp_path: Path) -> None:
+    def run(root: Path) -> None:
+        fd = os.open(root, os.O_RDONLY)
+        try:
+            with pytest.raises(FileNotFoundError):
+                os.unlink("missing", dir_fd=fd)
+            with pytest.raises(FileNotFoundError):
+                os.open("missing", os.O_WRONLY, dir_fd=fd)
+        finally:
+            os.close(fd)
+        with pytest.raises(OSError):
+            os.open("missing", os.O_WRONLY, dir_fd=1234567)
+
+    assert not record(tmp_path, run).ops
+
+
+def test_failed_untracked_truncate(tmp_path: Path) -> None:
+    with open(tmp_path / "existing", "wb") as f:
+
+        def run(root: Path) -> None:
+            with pytest.raises(OSError):
+                os.ftruncate(f.fileno(), -1)
+            with pytest.raises(OSError):
+                os.truncate(-1, 0)
+
+        assert not record(tmp_path, run).ops
+        with pytest.raises(UnsupportedOperationError, match="os.ftruncate.*existing"):
+            record(tmp_path, lambda root: os.ftruncate(f.fileno(), 0))
+
+
+@pytest.mark.parametrize("kind", ["fd", "path", "ftruncate"])
+def test_truncate_indices(tmp_path: Path, kind: str) -> None:
+    class Index:
+        def __init__(self, value: int) -> None:
+            self.value = value
+            self.calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            assert self.calls == 1
+            return self.value
+
+    path = tmp_path / "data"
+    path.write_bytes(b"abc")
+    size: Any = Index(2)
+
+    def run(root: Path) -> None:
+        if kind == "path":
+            os.truncate(path=path, length=size)
+        else:
+            with open(path, "r+b") as f:
+                fd: Any = Index(f.fileno())
+                if kind == "fd":
+                    os.truncate(path=fd, length=size)
+                else:
+                    os.ftruncate(fd, size)
+                assert fd.calls == 1
+
+    result = record(tmp_path, run)
+    assert size.calls == 1
+    assert result.ops == (Truncate(1, 2),)
+    assert path.read_bytes() == b"ab"
+
+
 def test_composite_helpers(tmp_path: Path) -> None:
     def run(root: Path) -> None:
         sub = root / "src"
@@ -706,6 +830,32 @@ record(Path(sys.argv[1]), _workload, on_op=stop)
             p.relative_to(root).as_posix(): None if p.is_dir() else p.read_bytes() for p in root.rglob("*")
         }
         assert actual == replay(replace(recording, ops=recording.ops[:n])), n
+
+
+@_windows
+def test_null_device_spellings(tmp_path: Path) -> None:
+    def run(root: Path) -> None:
+        for name in (os.devnull, r"\\.\NUL", "//./NUL", "\\\\.\\nUl\\", Path(os.devnull).resolve()):
+            with open(name, "wb") as stream:
+                assert stream.write(b"ok") == 2
+            fd = os.open(name, os.O_WRONLY)
+            try:
+                assert os.write(fd, b"ok") == 2
+            finally:
+                os.close(fd)
+
+    assert not record(tmp_path, run).ops
+
+
+@_windows
+def test_device_audit_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def run(root: Path) -> None:
+        for name in ("CON", r"\\.\CON", "//./nuL/", r"\\.\pipe\halfwrite-test"):
+            sys.audit("open", name, "w", os.O_WRONLY)
+
+    assert not record(tmp_path, run).ops
 
 
 @_windows

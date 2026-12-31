@@ -64,6 +64,20 @@ def _stat(path: Any, dir_fd: int | None = None) -> os.stat_result | None:
         return None
 
 
+def _windows_device(path: Path) -> bool:
+    # GetFullPathName expands bare DOS names such as CON. Keep drive, UNC
+    # and extended file paths on the normal filesystem resolution path.
+    name = os.path.abspath(path)
+    if not name.startswith("\\\\.\\"):
+        return False
+    device = name[4:].rstrip("\\").upper()
+    return (
+        device in {"NUL", "CON", "CONIN$", "CONOUT$", "AUX", "PRN"}
+        or device.startswith(("PIPE\\", "MAILSLOT\\"))
+        or (device.startswith(("COM", "LPT")) and device[3:].isdecimal())
+    )
+
+
 def _stored(path: Path) -> Path:
     # realpath expands Windows short names. On case-insensitive POSIX volumes
     # it preserves the spelling supplied by the caller.
@@ -169,13 +183,22 @@ class _Recorder:
             raise OSError("invalid directory descriptor path")
         return directory
 
-    def path(self, value: Any, dir_fd: int | None = None, *, call: str | None = None) -> str | None:
+    def path(
+        self,
+        value: Any,
+        dir_fd: int | None = None,
+        *,
+        call: str | None = None,
+        pending: list[str] | None = None,
+    ) -> str | None:
         try:
             if isinstance(value, int):
                 return self._fd_path(value)
             path = Path(os.fsdecode(value))
             if dir_fd is not None and not path.is_absolute():
                 path = self._directory(dir_fd) / path
+            if os.name == "nt" and _windows_device(path):
+                return None
             resolved = _stored(path)
             if not resolved.is_absolute():
                 raise ValueError("expected absolute path")
@@ -185,7 +208,8 @@ class _Recorder:
         except (ValueError, TypeError, OSError, RuntimeError, OverflowError, AttributeError) as exc:
             if call:
                 base = f" dir_fd={dir_fd}" if dir_fd is not None else ""
-                self.issues.append(f"{call}{base}: cannot resolve {value!r}: {exc}")
+                issues = self.issues if pending is None else pending
+                issues.append(f"{call}{base}: cannot resolve {value!r}: {exc}")
             return None
 
     def untracked(self, call: str, fd: int) -> None:
@@ -451,16 +475,10 @@ def _path_call(
     other = kw.get("dst_dir_fd")
     flags = (args[1] if len(args) > 1 else kw.get("flags", 0)) if call == "open" else 0
     modifying = f"os.{call}" if call != "open" or flags & _WRITE_FLAGS else None
-    src = rec.path(source, directory, call=modifying)
-    dst = rec.path(target, other, call=modifying) if rename else None
-    if src is None and dst is None:
-        if call == "open":
-            with _expect("open"):
-                return original(*args, **kw)
-        return original(*args, **kw)
-    if (directory is not None or other is not None) and modifying:
-        rec.issues.append(f"os.{call} dir_fd: {source} {target or ''}; pass absolute paths")
-    before = _stat(source, directory) if call == "open" else None
+    pending: list[str] = []
+    src = rec.path(source, directory, call=modifying, pending=pending)
+    dst = rec.path(target, other, call=modifying, pending=pending) if rename else None
+    before = _stat(source, directory) if call == "open" and src is not None else None
     # An unlink can be lost in a power failure. Writes through pre-existing
     # descriptors still matter even after the last name disappears.
     removed = src if call in ("unlink", "remove", "rmdir") else None
@@ -472,6 +490,11 @@ def _path_call(
     event = {"replace": "os.rename", "unlink": "os.remove", "open": "open"}.get(call, "os." + call)
     with _expect(event):
         result = original(*args, **kw)
+    rec.issues.extend(pending)
+    if src is None and dst is None:
+        return result
+    if (directory is not None or other is not None) and modifying:
+        rec.issues.append(f"os.{call} dir_fd: {source} {target or ''}; pass absolute paths")
     if removed:
         if previous is None:
             rec.issues.append(f"os.{call}: cannot identify removed entry {removed}")
@@ -515,15 +538,12 @@ def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
             result = original(*args, **kw)
             rec.emit(SyncAll())
             return result
-        fd: Any = args[0] if args else kw.get("fd", kw.get("path"))
-        if call in ("open", "mkdir", "rmdir", "remove", "unlink", "rename", "replace") or (
-            call == "truncate" and not isinstance(fd, int)
-        ):
+        if call in ("open", "mkdir", "rmdir", "remove", "unlink", "rename", "replace"):
             return _path_call(rec, call, original, args, kw)
-        position = 1 if call in ("copy_file_range", "splice") else 0
-        key = "dst" if position else "fd"
-        if position:
-            fd = args[position] if len(args) > position else kw.get(key)
+        position, key = 0, "path" if call == "truncate" else "fd"
+        if call in ("copy_file_range", "splice"):
+            position, key = 1, "dst"
+        fd: Any = args[position] if len(args) > position else kw.get(key)
         if not isinstance(fd, int) and (hasattr(fd, "__index__") or call in ("fsync", "fdatasync")):
             fd = (
                 fd.fileno()
@@ -534,6 +554,14 @@ def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
                 args = (*args[:position], fd, *args[position + 1 :])
             else:
                 kw[key] = fd
+        if call in ("truncate", "ftruncate"):
+            # Pass the same integer to the OS and the recorder on both paths.
+            if len(args) > 1:
+                args = (args[0], operator.index(args[1]), *args[2:])
+            elif "length" in kw:
+                kw["length"] = operator.index(kw["length"])
+            if call == "truncate" and not isinstance(fd, int):
+                return _path_call(rec, call, original, args, kw)
         entry = rec.descriptor(fd) if isinstance(fd, int) else None
         if call in ("close", "dup", "dup2"):
             result = original(*args, **kw)
@@ -544,6 +572,15 @@ def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
             else:
                 rec.fds.pop(result, None)
                 rec.untracked(f"os.{call}", result)
+            return result
+        if call in ("truncate", "ftruncate"):
+            with _expect("os.truncate"):
+                result = original(*args, **kw)
+            if entry is None:
+                rec.untracked(f"os.{call}", fd)
+            else:
+                size = args[1] if len(args) > 1 else kw["length"]
+                rec.emit(Truncate(entry.node, size, rec.paths[entry.node]))
             return result
         if entry is None:
             result = original(*args, **kw)
@@ -572,10 +609,6 @@ def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
                 rec.written(fd, entry, payload, len(payload), start)
                 return result
             rec.written(fd, entry, payload, result, offset, flags, size)
-        elif call in ("truncate", "ftruncate"):
-            with _expect("os.truncate"):
-                result = original(*args, **kw)
-            rec.emit(Truncate(entry.node, args[1] if len(args) > 1 else kw["length"], path))
         elif call in ("fsync", "fdatasync"):
             result = original(*args, **kw)
             sync = SyncDir if stat.S_ISDIR(entry.info.st_mode) else SyncFile
@@ -643,11 +676,17 @@ def _open(
     opener: Callable[[Any, int], int] | None = None,
 ) -> Any:
     rec = _active
-    if rec is not None and not isinstance(file, int):
+    if rec is None:
+        return _original_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
+    if not isinstance(file, int):
         file = os.fspath(file)
     modifying = "open" if any(c in mode for c in "wax+") else None
-    if rec is None or (opener is None and rec.path(file, call=modifying) is None):
-        return _original_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
+    pending: list[str] = []
+    # An unresolved path still needs the raw layer: creation or truncation
+    # can succeed even if setting up the text wrapper later fails.
+    if opener is None and rec.path(file, call=modifying, pending=pending) is None and not pending:
+        with _expect("open"):
+            return _original_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
     binary = "b" in mode
     if len(set(mode)) != len(mode) or (binary and "t" in mode):
         raise ValueError(f"invalid mode: {mode!r}")
@@ -665,6 +704,7 @@ def _open(
             closefd,
             opener=opener if opener is not None or isinstance(file, int) else _opener,
         )
+    rec.issues.extend(pending)
     try:
         if rec.descriptor(raw.fileno()) is None and raw.writable():
             rec.untracked("open", raw.fileno())
