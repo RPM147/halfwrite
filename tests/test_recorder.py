@@ -43,6 +43,9 @@ from halfwrite._recorder_tree import replay
 _BINARY = getattr(os, "O_BINARY", 0)
 _posix = pytest.mark.skipif(os.name != "posix", reason="POSIX descriptors")
 _windows = pytest.mark.skipif(os.name != "nt", reason="Windows CRT")
+_darwin = pytest.mark.skipif(sys.platform != "darwin", reason="macOS F_FULLFSYNC")
+if sys.platform == "darwin":
+    from fcntl import fcntl as early_fcntl
 
 
 def test_snapshot_and_metadata(tmp_path: Path) -> None:
@@ -1200,6 +1203,98 @@ def test_fsync_file_object(tmp_path: Path) -> None:
                 os.fsync(handle)
 
     assert record(sub, run).ops == (Link(0, "data", 1, False), SyncFile(1))
+
+
+def test_fullfsync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = ModuleType("fcntl")
+    late = ModuleType("late_fcntl")
+    calls: list[tuple[object, ...]] = []
+
+    class Index:
+        def __init__(self, value: int):
+            self.value = value
+
+        def __index__(self) -> int:
+            value, self.value = self.value, -1
+            return value
+
+    def original(*args: object) -> int:
+        calls.append(args)
+        if args[-1] == "fail":
+            raise OSError("sync failed")
+        return 7
+
+    vars(module).update(fcntl=original, F_FULLFSYNC=51, F_BARRIERFSYNC=85, F_GETPATH=50)
+    monkeypatch.setitem(sys.modules, "fcntl", module)
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    def run(root: Path) -> None:
+        import fcntl
+
+        monkeypatch.setitem(sys.modules, late.__name__, late)
+        exec("from fcntl import fcntl", vars(late))
+        with (root / "file").open("wb") as f:
+            fd = f.fileno()
+            assert late.fcntl(Index(fd), Index(51)) == 7
+            assert fcntl.fcntl(f, 51, 0) == 7
+            with pytest.raises(OSError, match="sync failed"):
+                fcntl.fcntl(fd, 51, "fail")
+            fcntl.fcntl(fd, fcntl.F_BARRIERFSYNC)
+            fcntl.fcntl(fd, fcntl.F_GETPATH, b"path")
+            assert calls == [(fd, 51), (fd, 51, 0), (fd, 51, "fail"), (fd, 85), (fd, 50, b"path")]
+
+    assert record(tmp_path, run).ops == (Link(0, "file", 1, False), SyncFile(1), SyncFile(1))
+    assert late.fcntl is module.fcntl is original
+
+
+def test_fullfsync_directory_and_unknown_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with (tmp_path / "file").open("wb") as stream:
+        rec = _recorder._Recorder(tmp_path, None)
+        directory = _recorder._Descriptor(0, os.O_RDONLY, tmp_path.stat())
+        monkeypatch.setattr(rec, "descriptor", lambda fd: directory if fd == 999999 else None)
+        fcntl = _recorder._watch_fullfsync(lambda fd, cmd: 0, 51)
+        with monkeypatch.context() as patch:
+            patch.setattr(_recorder, "_active", rec)
+            fcntl(999999, 51)
+            fcntl(stream, 51)
+        assert rec.ops == [SyncDir(0)]
+        with pytest.raises(UnsupportedOperationError, match="untracked descriptor"):
+            rec.finish()
+
+
+@_darwin
+def test_real_fullfsync(tmp_path: Path) -> None:
+    import fcntl
+
+    original = fcntl.fcntl
+
+    def run(root: Path) -> None:
+        with (root / "file").open("wb") as f:
+            fcntl.fcntl(f, fcntl.F_FULLFSYNC)
+            early_fcntl(f.fileno(), fcntl.F_FULLFSYNC)
+
+    assert record(tmp_path, run).ops == (Link(0, "file", 1, False), SyncFile(1), SyncFile(1))
+    assert early_fcntl is fcntl.fcntl is original
+
+
+@_darwin
+def test_failed_fullfsync(tmp_path: Path) -> None:
+    import fcntl
+
+    def run(root: Path) -> None:
+        with pytest.raises(OSError):
+            fcntl.fcntl(999999, fcntl.F_FULLFSYNC)
+
+    assert not record(tmp_path, run).ops
+
+
+@_darwin
+def test_untracked_fullfsync(tmp_path: Path) -> None:
+    import fcntl
+
+    with (tmp_path / "file").open("wb") as f:
+        with pytest.raises(UnsupportedOperationError, match="untracked descriptor"):
+            record(tmp_path, lambda root: fcntl.fcntl(f, fcntl.F_FULLFSYNC))
 
 
 def test_open_identity_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -219,6 +219,10 @@ class _Recorder:
         if path is not None:
             self.issues.append(f"{call}: untracked descriptor for {self.root / path}; open in run")
 
+    def synced(self, entry: _Descriptor) -> None:
+        sync = SyncDir if stat.S_ISDIR(entry.info.st_mode) else SyncFile
+        self.emit(sync(entry.node, self.paths[entry.node]))
+
     def node(self, path: str, call: str) -> int | None:
         node = self.nodes.get(path)
         if node is None:
@@ -613,8 +617,7 @@ def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
             rec.written(fd, entry, payload, result, offset, flags, size)
         elif call in ("fsync", "fdatasync"):
             result = original(*args, **kw)
-            sync = SyncDir if stat.S_ISDIR(entry.info.st_mode) else SyncFile
-            rec.emit(sync(entry.node, path))
+            rec.synced(entry)
         else:
             result = original(*args, **kw)
             rec.issues.append(f"os.{call}: {path}; use ordinary writes")
@@ -754,6 +757,32 @@ def _aliases(functions: dict[int, Any]) -> Iterator[tuple[dict[str, Any], str, A
                 yield namespace, key, replacement
 
 
+def _watch_fullfsync(original: Callable[..., Any], fullfsync: int) -> Callable[..., Any]:
+    @wraps(original)
+    def fcntl(fd: Any, cmd: Any, /, *args: Any) -> Any:
+        rec = _active
+        if rec is None:
+            return original(fd, cmd, *args)
+        command = operator.index(cmd)
+        if command != fullfsync:
+            return original(fd, command, *args)
+        if not isinstance(fd, int):
+            fileno = getattr(fd, "fileno", None)
+            if fileno is not None:
+                fd = fileno()
+        number = operator.index(fd)
+        entry = rec.descriptor(number)
+        # The audit event precedes the system call, which can still fail.
+        result = original(number, command, *args)
+        if entry is None:
+            rec.untracked("fcntl.F_FULLFSYNC", number)
+        else:
+            rec.synced(entry)
+        return result
+
+    return fcntl
+
+
 def _watch_fork_exec(original: Callable[..., Any]) -> Callable[..., Any]:
     # multiprocessing.spawn calls this directly without an audit event before 3.14.
     @wraps(original)
@@ -781,6 +810,11 @@ def _patches() -> Iterator[None]:
             wrapped = _watch_fork_exec(native.fork_exec)
             replacements[id(native.fork_exec)] = wrapped
             patch(vars(native), "fork_exec", wrapped)
+        if sys.platform == "darwin":
+            fcntl = import_module("fcntl")
+            wrapped = _watch_fullfsync(fcntl.fcntl, fcntl.F_FULLFSYNC)
+            replacements[id(fcntl.fcntl)] = wrapped
+            patch(vars(fcntl), "fcntl", wrapped)
         for name in _OS:
             if name in vars(os):
                 original = vars(os)[name]
