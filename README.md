@@ -1,1 +1,98 @@
 # halfwrite
+
+[![CI](https://github.com/RPM147/halfwrite/actions/workflows/ci.yml/badge.svg)](https://github.com/RPM147/halfwrite/actions/workflows/ci.yml)
+
+**Your save function works. Does it still work if the power goes out halfway through?**
+
+halfwrite is a pytest plugin and a small Python library that answers this question. It records the file operations of your code, builds the disk states that a killed process or a power loss can leave behind, and runs your own check on each of them.
+
+```python
+import json, os
+
+def save(path, config):                       # looks atomic, is not
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(config))
+    os.replace(tmp, path)
+
+def test_save_survives_a_crash(crash_safety):
+    crash_safety(
+        setup=lambda root: save(root / "config.json", {"mode": "old"}),
+        run=lambda root: save(root / "config.json", {"mode": "new"}),
+        check=lambda root: json.loads((root / "config.json").read_text()),
+    )
+```
+
+```
+a power loss after step 3 of 3 breaks the check
+
+   1  create  config.tmp
+   2  write   config.tmp  15 bytes at 0           LOST: not synced before the crash
+   3  rename  config.tmp -> config.json
+ >>> power loss
+
+files after the restart:
+   config.json  0 bytes (before: 15 bytes)
+
+check failed: JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+hint: sync config.tmp (flush, then os.fsync) before renaming it
+```
+
+The rename reached the disk, the data did not, and both the old and the new settings are gone. With `flush()` and `os.fsync()` before the rename the test passes.
+
+It runs on Windows, macOS and Linux, in the same process as your tests, and has no dependencies. It needs no root rights, containers or special filesystem.
+
+## Install
+
+```
+pip install git+https://github.com/RPM147/halfwrite
+```
+
+Python 3.11 or newer. `python -m halfwrite` shows a demo.
+
+## Use
+
+The `crash_safety` fixture and `halfwrite.check_crash_safety` take the same arguments. Every function receives the test directory as a `pathlib.Path`. It is a different directory for each state, so do not keep absolute paths from an earlier call.
+
+| Argument | Meaning |
+| --- | --- |
+| `run(root)` | The code under test. Runs once. |
+| `check(root)` | Must hold after a crash at **any** moment. Typically: the old or the new data can be read. Fails by raising an exception or returning `False`. |
+| `setup(root)` | Optional. Creates the files that exist, safely on disk, before `run`. |
+| `check_done(root)` | Optional. Must also hold for a crash **after** `run` returned. Typically: the new data is there. |
+| `models` | `("kill", "power")` by default. `kill`: the process dies. `power`: the machine dies, and unsynced data may be lost, torn or zeroed. |
+| `max_states` | Limit on the number of distinct states, 2000 by default. |
+
+`check` may repair files, as your application does at startup: call your real loading code there.
+
+### Three results, not two
+
+- **Pass**: every state was checked. The returned report says how many.
+- **`CrashSafetyError`**: a state broke the check. The report shows the simplest one, and its files are kept so you can look at them.
+- **`InconclusiveError`**: halfwrite cannot tell, so the test does not pass. This happens when files were changed in a way it cannot follow (`sqlite3`, C extensions, `ctypes`, subprocesses, other threads, links, `mmap`), or when there are too many states. Every recording ends with a comparison of the recorded operations with the real directory, so changes made behind its back are noticed.
+
+If you get a `StateLimitError`, save less data in the test. The number of states grows with the number of unsynced writes, not with the size of your real files.
+
+## What a pass means
+
+It means that no state **of the documented model** breaks your check. The model is deliberately small and precise: metadata operations persist in order, as on journaling filesystems, while unsynced file data may be missing, torn, zero-filled, or have one hole. It does not combine every imaginable reordering, and it trusts `fsync`. [docs/model.md](docs/model.md) has the exact rules and the limits.
+
+Two platform notes:
+
+- On Windows, Python cannot sync a directory. `check_done` therefore treats finished renames as durable there. Run your tests on Linux or macOS too if you need this guarantee.
+- On macOS, `os.fsync` does not flush the drive's cache. `fcntl.F_FULLFSYNC` does, but halfwrite does not count it as a sync.
+
+## How it is tested
+
+- The state enumerator is compared with an independent brute-force implementation of the model on thousands of random operation sequences.
+- The `kill` model is compared with reality: a real process is terminated after each operation, and the files it leaves must match.
+- A set of known-broken and known-correct save functions must get the right verdict.
+
+## Related tools
+
+- [ALICE](https://github.com/madthanu/alice) and [wal-crash](https://github.com/ahmed-hashim-pro/wal-crash) trace whole programs with `strace` on Linux. Use them for databases and for code that is not Python.
+- [CrashMonkey](https://github.com/utsaslab/crashmonkey) tests filesystems, [LazyFS](https://github.com/dsrhaslab/lazyfs) is a FUSE filesystem that drops unsynced data.
+- [pytest-powercut](https://github.com/byabasaija/pytest-powercut) interrupts database transactions and HTTP calls between steps. It does not model what is on the disk.
+
+## License
+
+MIT
