@@ -64,13 +64,15 @@ The `crash_safety` fixture and `halfwrite.check_crash_safety` take the same argu
 
 `check` may repair files, as your application does at startup: call your real loading code there.
 
+The functions must be ordinary functions. For async code, call `asyncio.run(...)` inside them. An `async def` or a generator is `InconclusiveError`, because its body would never run.
+
 ### Three results, not two
 
 - **Pass**: every state was checked. The returned report says how many.
-- **`CrashSafetyError`**: a state broke the check. The report shows the simplest one, and its files are kept so you can look at them.
+- **`CrashSafetyError`**: a state broke the check. The report shows the simplest one, or the first one found if there are too many states to check all of them. Its files are kept so you can look at them.
 - **`InconclusiveError`**: halfwrite cannot tell, so the test does not pass. This happens when files were changed in a way it cannot follow (`sqlite3`, C extensions, `ctypes`, subprocesses, other threads, links, `mmap`), or when there are too many states. Every recording ends with a comparison of the recorded operations with the real directory, so changes made behind its back are noticed if they leave a trace. A C extension that changes a file and restores it before `run` returns is not.
 
-If you get a `StateLimitError`, save less data in the test. The number of states grows with the number of unsynced writes, not with the size of your real files.
+If you get a `StateLimitError`, save less data in the test. The number of states grows with the number of unsynced writes: Python writes a large file in many blocks. The worst cases, in which everything that was not synced is lost, are checked first, so broken code is usually found even when the limit is reached.
 
 ## What a pass means
 
@@ -79,7 +81,7 @@ It means that no state **of the documented model** breaks your check. The model 
 Two platform notes:
 
 - On Windows, Python cannot sync a directory. `check_done` therefore treats finished renames as durable there. Run your tests on Linux or macOS too if you need this guarantee.
-- On macOS, `os.fsync` does not flush the drive's cache. `fcntl.F_FULLFSYNC` does, but halfwrite does not count it as a sync.
+- On macOS, `os.fsync` does not flush the drive's cache, `fcntl.fcntl(fd, fcntl.F_FULLFSYNC)` does. halfwrite counts both as a sync, so it does not tell you when the weaker one is not enough.
 
 ## How it is tested
 
