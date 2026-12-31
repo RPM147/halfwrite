@@ -1796,3 +1796,294 @@ def test_worker_raw_thread(tmp_path: Path) -> None:
 def test_worker_subinterpreter(tmp_path: Path) -> None:
     with pytest.raises(UnsupportedOperationError, match="subinterpreter"):
         record(tmp_path, lambda _: sys.audit("cpython.PyInterpreterState_New"))
+
+
+@pytest.mark.parametrize("call", ["write", "dup", "dup2", "fullfsync", "sendfile"])
+def test_race_untracked_reuse(tmp_path: Path, call: str) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    path = root / "data"
+    path.write_bytes(b"old")
+    write, dup, dup2 = os.write, os.dup, os.dup2
+
+    with path.open("r+b") as held, open(os.devnull, "wb") as outside:
+        fd = held.fileno()
+
+        def reuse(number: int) -> None:
+            # The syscall succeeded, but its wrapper has not returned.
+            os.dup2(outside.fileno(), number)
+            path.write_bytes(b"old")
+
+        def delayed(*args: Any) -> int:
+            if call in ("dup", "dup2"):
+                result = dup(*args) if call == "dup" else dup2(*args)
+                _worker(lambda: reuse(result))
+            else:
+                result = 0 if call == "fullfsync" else write(fd, b"bad")
+                _worker(lambda: reuse(fd))
+            return result
+
+        def run(_: Path) -> None:
+            wrapped = _recorder._intercept(call, delayed)
+            if call == "fullfsync":
+                _recorder._watch_fullfsync(delayed, 51)(fd, 51)
+            elif call == "dup":
+                os.close(wrapped(fd))
+            elif call == "dup2":
+                with open(os.devnull, "wb") as target:
+                    wrapped(fd, target.fileno())
+            elif call == "sendfile":
+                wrapped(fd, outside.fileno(), 0, 3)
+            else:
+                wrapped(fd, b"bad")
+
+        with pytest.raises(UnsupportedOperationError, match="untracked descriptor.*data"):
+            record(root, run)
+
+
+def test_race_pipe_closed_after_write(tmp_path: Path) -> None:
+    read, write = os.pipe()
+    native = os.write
+
+    def delayed(fd: int, data: bytes) -> int:
+        count = native(fd, data)
+        _worker(lambda: os.close(fd))
+        return count
+
+    try:
+        record(tmp_path, lambda _: _recorder._intercept("write", delayed)(write, b"x"))
+    finally:
+        os.close(read)
+
+
+def test_race_double_raw_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    waiting = threading.Event()
+    main = threading.current_thread()
+
+    def run(root: Path) -> None:
+        raw = (root / "first").open("wb", buffering=0)
+        fd = raw.fileno()
+        rec = _recorder._active
+        assert rec is not None
+        lock = rec.lock
+
+        class Gate:
+            def __enter__(self) -> None:
+                if threading.current_thread() is not main:
+                    waiting.set()
+                assert lock.acquire(timeout=3)
+
+            def __exit__(self, *args: object) -> None:
+                lock.release()
+
+        monkeypatch.setattr(rec, "lock", Gate())
+        # Stop the competing close exactly at its first lock acquisition.
+        with lock:
+            thread, done = _start(raw.close)
+            assert waiting.wait(3)
+            raw.close()
+            other = os.open(root / "second", os.O_CREAT | os.O_WRONLY | _BINARY)
+            if other != fd:
+                os.dup2(other, fd)
+                os.close(other)
+        try:
+            thread.join(3)
+            done.result(0)
+            os.write(fd, b"new")
+        finally:
+            os.close(fd)
+
+    assert record(tmp_path, run).ops[-1] == Write(2, 0, b"new")
+
+
+def test_race_preexisting_writable_users(tmp_path: Path) -> None:
+    path = tmp_path / "data"
+    path.write_bytes(b"old")
+    names = ("opening", "reading", "wrapping")
+    pools = [ThreadPoolExecutor(1, thread_name_prefix=name) for name in names]
+
+    def run(root: Path) -> None:
+        with path.open("r+b", buffering=0) as stream:
+            os.close(pools[0].submit(os.open, path, os.O_RDWR).result(3))
+            pools[1].submit(stream.read, 1).result(3)
+            pools[2].submit(lambda: open(stream.fileno(), "wb", closefd=False).close()).result(3)
+
+    try:
+        for pool in pools:
+            pool.submit(int).result(3)
+        with pytest.raises(UnsupportedOperationError) as caught:
+            record(tmp_path, run)
+        for name in names:
+            assert name in str(caught.value)
+    finally:
+        for pool in pools:
+            pool.shutdown(wait=False)
+
+    def joined(root: Path) -> None:
+        with path.open("r+b") as stream:
+            _worker(lambda: os.lseek(stream.fileno(), 0, os.SEEK_SET))
+            stream.write(b"new")
+
+    assert record(tmp_path, joined).threads == 1
+
+
+@pytest.mark.parametrize("call", ["posix_fallocate", "sendfile", "copy_file_range", "splice"])
+def test_race_failed_unsupported_call(tmp_path: Path, call: str) -> None:
+    def failed(*args: Any) -> int:
+        raise OSError("failed")
+
+    def run(root: Path) -> None:
+        with (root / "data").open("w+b") as stream:
+            fd = stream.fileno()
+            args = (fd, 0, 1) if call == "posix_fallocate" else (fd, fd, 1)
+            if call == "sendfile":
+                args = (fd, fd, None, 1)
+            with pytest.raises(OSError, match="failed"):
+                _recorder._intercept(call, failed)(*args)
+            if hasattr(os, call):
+                # Exercise the native error path too, where available.
+                invalid = (fd, -1, 0, 1) if call == "sendfile" else (-1, fd, 1)
+                if call == "posix_fallocate":
+                    invalid = (fd, 0, -1)
+                with pytest.raises(OSError):
+                    getattr(os, call)(*invalid)
+
+    assert record(tmp_path, run).ops == (Link(0, "data", 1, False),)
+
+
+@pytest.mark.parametrize("call", ["sendfile", "copy_file_range", "splice"])
+@pytest.mark.parametrize("keyword", [False, True])
+def test_race_explicit_source_offset(tmp_path: Path, call: str, keyword: bool) -> None:
+    transfer = _recorder._intercept(call, lambda *args, **kw: 0)
+
+    def run(root: Path) -> None:
+        with (root / "data").open("w+b") as stream, open(os.devnull, "wb") as outside:
+            src, dst = stream.fileno(), outside.fileno()
+            if call == "sendfile":
+                if keyword:
+                    transfer(dst, src, offset=0, count=1)
+                else:
+                    transfer(dst, src, 0, 1)
+            elif keyword:
+                transfer(src, dst, 1, offset_src=0)
+            else:
+                transfer(src, dst, 1, 0)
+
+    assert record(tmp_path, run).ops == (Link(0, "data", 1, False),)
+
+    def implicit(root: Path) -> None:
+        with (root / "data").open("r+b") as stream, open(os.devnull, "wb") as outside:
+            src, dst = stream.fileno(), outside.fileno()
+            if call == "sendfile":
+                transfer(dst, src, None, 1)
+            else:
+                transfer(src, dst, 1)
+
+    with pytest.raises(UnsupportedOperationError, match="shared file position"):
+        record(tmp_path, implicit)
+
+
+@pytest.mark.parametrize("call", ["raw", "readinto", "readv", "preadv"])
+def test_race_release_failed_reads(tmp_path: Path, call: str) -> None:
+    def failed(*args: Any) -> int:
+        raise OSError("failed")
+
+    def run(root: Path) -> None:
+        data = bytearray(4)
+        with (root / "write-only").open("wb", buffering=0) as stream:
+            fd = stream.fileno()
+            with pytest.raises(OSError) as caught:
+                if call == "raw":
+                    stream.readinto(data)
+                else:
+                    read = getattr(os, call, _recorder._intercept(call, failed))
+                    offset = (0,) if call == "preadv" else ()
+                    read(fd, data if call == "readinto" else [data], *offset)
+            data.extend(b"resizable")
+            assert caught.traceback
+
+    record(tmp_path, run)
+
+
+def test_race_open_during_next_recording(tmp_path: Path) -> None:
+    entered, resume = threading.Event(), threading.Event()
+    path = tmp_path / "data"
+    path.write_bytes(b"old")
+
+    class Name:
+        def __fspath__(self) -> str:
+            entered.set()
+            assert resume.wait(3)
+            return str(path)
+
+    def first(root: Path) -> None:
+        nonlocal thread, done
+        thread, done = _start(lambda: os.close(os.open(Name(), os.O_WRONLY | os.O_TRUNC)))
+        assert entered.wait(3)
+        raise ValueError("stop")
+
+    def second(root: Path) -> None:
+        resume.set()
+        thread.join(3)
+        done.result(0)
+        path.write_bytes(b"old")
+
+    thread: threading.Thread
+    done: Future[object]
+    with pytest.raises(ValueError, match="stop"):
+        record(tmp_path, first)
+    with pytest.raises(UnsupportedOperationError, match="open.*data"):
+        record(tmp_path, second)
+
+
+def test_race_wrapping_untracked_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dup2 = os.dup2
+    with (tmp_path / "held").open("wb") as held, open(os.devnull, "wb") as outside:
+
+        class Reused(_recorder._Raw):
+            def __init__(self, fd: int, mode: str, own: bool):
+                super().__init__(fd, mode, own)
+                dup2(outside.fileno(), fd)
+
+        def run(root: Path) -> None:
+            monkeypatch.setattr(_recorder, "_Raw", Reused)
+            open(held.fileno(), "wb", buffering=0, closefd=False).close()
+
+        with pytest.raises(UnsupportedOperationError, match="open.*untracked descriptor.*held"):
+            record(tmp_path, run)
+
+
+def test_race_pending_untracked_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    start, written, resume = threading.Event(), threading.Event(), threading.Event()
+    path = tmp_path / "held"
+    path.write_bytes(b"old")
+    native = os.write
+
+    def delayed(fd: int, data: bytes) -> int:
+        count = native(fd, data)
+        written.set()
+        assert resume.wait(3)
+        return count
+
+    def worker() -> None:
+        assert start.wait(3)
+        _recorder._intercept("write", delayed)(held.fileno(), b"bad")
+
+    def run(root: Path) -> None:
+        start.set()
+        assert written.wait(3)
+        path.write_bytes(b"old")
+
+    def join(timeout: float) -> None:
+        resume.set()
+        threading.Thread.join(thread, timeout)
+
+    with path.open("r+b") as held:
+        thread, done = _start(worker)
+        monkeypatch.setattr(thread, "join", join)
+        try:
+            with pytest.raises(UnsupportedOperationError, match="os.write.*untracked descriptor.*held"):
+                record(tmp_path, run)
+        finally:
+            join(3)
+            done.result(0)

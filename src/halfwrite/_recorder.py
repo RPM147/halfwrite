@@ -15,7 +15,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from importlib import import_module
@@ -133,6 +133,7 @@ class _Recorder:
         self.returned = False
         self.thread = threading.current_thread()
         self.threads: set[threading.Thread] = set()
+        self.writable_users: set[threading.Thread] = set()
         self.on_op = on_op
         self.issues: list[str] = []
         self.ops: list[Op] = []
@@ -167,6 +168,12 @@ class _Recorder:
                 pass
             self.fds.pop(fd, None)
         return None
+
+    def use(self, fd: int) -> _Descriptor | None:
+        entry = self.descriptor(fd)
+        if entry and entry.flags & (os.O_RDWR | os.O_WRONLY):
+            self.writable_users.add(threading.current_thread())
+        return entry
 
     def _fd_path(self, fd: int) -> str | None:
         entry = self.descriptor(fd)
@@ -230,10 +237,13 @@ class _Recorder:
                 issues.append(f"{call}{base}: cannot resolve {value!r}: {exc}")
             return None
 
-    def untracked(self, call: str, fd: int) -> None:
-        path = self.path(fd, call=call)
+    def untracked(self, call: str, fd: int, pending: list[str]) -> None:
+        path = self.path(fd, call=call, pending=pending)
         if path is not None:
-            self.issues.append(f"{call}: untracked descriptor for {self.root / path}; open in run")
+            # A pre-existing worker can still be between the syscall and
+            # reporting its result when run returns.
+            self.writable_users.add(threading.current_thread())
+            pending.append(f"{call}: untracked descriptor for {self.root / path}; open in run")
 
     def synced(self, entry: _Descriptor) -> None:
         sync = SyncDir if stat.S_ISDIR(entry.info.st_mode) else SyncFile
@@ -312,6 +322,8 @@ class _Recorder:
         if node is None:
             return
         self.fds[fd] = _Descriptor(node, flags, info)
+        if flags & (os.O_RDWR | os.O_WRONLY):
+            self.writable_users.add(threading.current_thread())
         if flags & os.O_TRUNC and before and before.st_size and stat.S_ISREG(info.st_mode):
             self.emit(Truncate(node, 0, path))
 
@@ -349,14 +361,26 @@ class _Recorder:
             self.emit(SyncFile(entry.node, path))
 
     def wait_for_workers(self, before: set[threading.Thread]) -> None:
+        global _active
         with self.lock:
             self.returned = True
-            writers = self.threads.copy()
         deadline = time.monotonic() + 1
         # A worker may start another worker while winding down. Never join
         # under the recorder lock, even if the worker looks idle.
-        seen = before - writers | {self.thread}
-        while workers := (set(threading.enumerate()) | writers) - seen:
+        seen = {self.thread}
+        while True:
+            started = set(threading.enumerate()) - before
+            with self.lock:
+                workers = (started | self.threads | self.writable_users) - seen
+                # Keep the final check and detachment atomic with first use
+                # of a writable descriptor by a pre-existing worker.
+                if not workers:
+                    _active = None
+                    return
+                if time.monotonic() >= deadline:
+                    self.issues.append("workers still starting after run returned; join them inside run")
+                    _active = None
+                    return
             seen.update(workers)
             for worker in workers:
                 try:
@@ -370,10 +394,6 @@ class _Recorder:
                     f"thread {worker.name} still alive after run returned; "
                     "join it or shut down the executor inside run"
                 )
-            if time.monotonic() >= deadline:
-                if set(threading.enumerate()) - seen:
-                    self.issue("workers still starting after run returned; join them inside run")
-                break
 
     def finish(self) -> Recording:
         result = Recording(self.start.files, self.start.dirs, tuple(self.ops), max(1, len(self.threads)))
@@ -389,10 +409,10 @@ class _Recorder:
 
 
 @contextmanager
-def _expect(event: str) -> Iterator[None]:
+def _expect(rec: _Recorder, event: str) -> Iterator[None]:
     # Consume only our own event. In particular, a custom opener is user code.
     previous = getattr(_local, "event", None)
-    _local.event = event
+    _local.event = (rec, event)
     try:
         yield
     finally:
@@ -431,7 +451,7 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
     rec = _active
     if rec is None:
         return
-    if getattr(_local, "event", None) == event:
+    if getattr(_local, "event", None) == (rec, event):
         _local.event = None
         return
     if event in ("_thread.start_new_thread", "_thread.start_joinable_thread"):
@@ -578,10 +598,8 @@ def _arguments(call: str, args: tuple[Any, ...], kw: dict[str, Any]) -> tuple[An
         if key == 1:
             if call in _WRITES:
                 return [_payload(item) for item in value] if call.endswith("v") else _payload(value)
-            if call in ("readv", "preadv"):
-                return [memoryview(item) for item in value]
-            if call == "readinto":
-                return memoryview(value)
+            if call in ("readv", "preadv", "readinto"):
+                return value
         if call == "dup2" and key in (2, "inheritable"):
             return bool(value)
         if call in _TRANSFERS and key not in (0, 1, "src", "dst", "in_fd", "out_fd"):
@@ -620,7 +638,7 @@ def _path_call(
         removed = None
     previous = _stat(rec.root / removed) if removed else None
     event = {"replace": "os.rename", "unlink": "os.remove", "open": "open"}.get(call, "os." + call)
-    with _expect(event):
+    with _expect(rec, event):
         result = original(*args, **kw)
     rec.issues.extend(pending)
     if src is None and dst is None:
@@ -689,7 +707,9 @@ def _path_step(
                         args = (absolute, *args[1:])
                     else:
                         kw["path"] = absolute
-    with _expect("open"):
+    if _active is not rec:
+        return original(*args, **kw)
+    with _expect(rec, "open"):
         return original(*args, **kw)
 
 
@@ -734,23 +754,39 @@ def _fd_step(
         with rec.lock:
             # Read-only handles need neither an identity check nor a locked read.
             entry = rec.fds.get(fd) if _active is rec else None
-            if entry and entry.flags & (os.O_RDWR | os.O_WRONLY) and rec.descriptor(fd):
+            if entry and entry.flags & (os.O_RDWR | os.O_WRONLY) and rec.use(fd):
                 return original(*args, **kw)
         return original(*args, **kw)
 
     label = call if raw or call.startswith("fcntl.") else f"os.{call}"
+    pending: list[str] = []
     with rec.lock:
         active = _active is rec
-        entry = rec.descriptor(fd) if active else None
+        if active and call in _TRANSFERS:
+            if call == "sendfile":
+                source = args[1] if len(args) > 1 else kw.get("in_fd")
+                offset = args[2] if len(args) > 2 else kw.get("offset")
+            else:
+                source = args[0] if args else kw.get("src")
+                offset = args[3] if len(args) > 3 else kw.get("offset_src")
+            src = rec.use(source) if source is not None else None
+            if src and src.flags & os.O_RDWR and offset is None:
+                pending.append(f"{label}: shared file position; use ordinary reads")
+        entry = rec.use(fd) if active else None
+        # Once unlocked, even a successful call may return after fd has
+        # been closed and reused. For dup and dup2 classify the source.
+        if active and entry is None and call != "close":
+            rec.untracked(label, fd, pending)
         if active and call == "dup2":
             target = args[1] if len(args) > 1 else kw["fd2"]
-            if entry or target in rec.fds:
+            replaced = rec.use(target)
+            if entry or replaced:
                 result = original(*args, **kw)
                 if entry:
                     rec.fds[target] = entry
                 else:
                     rec.fds.pop(target, None)
-                    rec.untracked(label, target)
+                    rec.issues.extend(pending)
                 return result
         if entry is not None:
             if call == "close":
@@ -762,7 +798,7 @@ def _fd_step(
                 rec.fds[result] = entry
                 return result
             elif call in ("truncate", "ftruncate"):
-                with _expect("os.truncate"):
+                with _expect(rec, "os.truncate"):
                     result = original(*args, **kw)
                 size = result if raw else args[1] if len(args) > 1 else kw["length"]
                 rec.emit(Truncate(entry.node, size, rec.paths[entry.node]))
@@ -779,20 +815,21 @@ def _fd_step(
                 rec.synced(entry)
                 return result
             else:
-                rec.issues.append(f"{label}: {rec.paths[entry.node]}; use ordinary writes")
+                pending.append(f"{label}: {rec.paths[entry.node]}; use ordinary writes")
 
     # Pipes, devices and unsupported transfers can block on another worker.
     # In particular, never pop an fd here: it may already have been reused.
     if not active or call == "close":
         return original(*args, **kw)
     if call in ("truncate", "ftruncate"):
-        with _expect("os.truncate"):
+        with _expect(rec, "os.truncate"):
             result = original(*args, **kw)
     else:
         result = original(*args, **kw)
-    with rec.lock:
-        if _active is rec and entry is None:
-            rec.untracked(label, result if call in ("dup", "dup2") else fd)
+    if pending:
+        with rec.lock:
+            if _active is rec:
+                rec.issues.extend(pending)
     return result
 
 
@@ -812,16 +849,18 @@ def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
         fd: Any = args[0] if args else kw.get("path" if call == "truncate" else "fd")
         if call in _PATHS or (call == "truncate" and not isinstance(fd, int)):
             return _path_step(rec, call, original, args, kw)
-        if call in _TRANSFERS:
-            if call == "sendfile":
-                source = args[1] if len(args) > 1 else kw.get("in_fd")
-                fd = args[0] if args else kw.get("out_fd")
-            else:
-                source = args[0] if args else kw.get("src")
-                fd = args[1] if len(args) > 1 else kw.get("dst")
-            with rec.lock:
-                if _active is rec and source in rec.fds and rec.fds[source].flags & os.O_RDWR:
-                    rec.issues.append(f"os.{call}: shared file position; use ordinary reads")
+        if call == "sendfile":
+            fd = args[0] if args else kw.get("out_fd")
+        elif call in ("copy_file_range", "splice"):
+            fd = args[1] if len(args) > 1 else kw.get("dst")
+        elif call in ("readinto", "readv", "preadv"):
+            # A traceback can keep args alive. Release every export even if
+            # acquiring a later buffer fails, and do it outside the lock.
+            with ExitStack() as stack:
+                buffers = [args[1]] if call == "readinto" else args[1]
+                views = [stack.enter_context(memoryview(b)) for b in buffers]
+                prepared = views[0] if call == "readinto" else views
+                return _fd_step(rec, fd, call, original, (fd, prepared, *args[2:]), kw)
         return _fd_step(rec, fd, call, original, args, kw)
 
     return wrapper
@@ -853,13 +892,20 @@ class _Raw(io.FileIO):
         return self._step("readall", super().readall)
 
     def readinto(self, b: Any, /) -> int:
-        return self._step("readinto", super().readinto, memoryview(b))
+        with memoryview(b) as view:
+            return self._step("readinto", super().readinto, view)
 
     def close(self) -> None:
-        if self.closefd:
-            self._step("close", super().close)
-        else:
-            super().close()
+        rec = _active
+        if rec is not None:
+            with rec.lock:
+                if _active is rec and super().closefd and not super().closed:
+                    fd = super().fileno()
+                    if rec.use(fd):
+                        super().close()
+                        rec.fds.pop(fd, None)
+                        return
+        super().close()
 
 
 def _opener(path: Any, flags: int) -> int:
@@ -888,6 +934,7 @@ def _open(
         active = _active is rec
         outside = (
             active
+            and not isinstance(file, int)
             and opener is None
             and rec.path(file, call=modifying, pending=pending) is None
             and not pending
@@ -907,21 +954,29 @@ def _open(
     # os.open records creation/truncation even if building a later layer fails.
     # tempfile passes its directory here and opens the actual file in its opener.
     raw_mode = str.__str__(mode.replace("t", ""))
-    with _expect("open"):
-        if isinstance(file, int):
-            # FileIO can seek to EOF on a shared descriptor in append mode.
-            own = bool(closefd)
-            with rec.lock:
+    if isinstance(file, int):
+        own = bool(closefd)
+        with rec.lock:
+            entry = rec.use(file) if _active is rec else None
+            if entry:
+                # FileIO can seek to EOF on a shared descriptor in append mode.
+                with _expect(rec, "open"):
+                    raw = _Raw(file, raw_mode, own)
+            elif _active is rec and modifying:
+                rec.untracked("open", file, pending)
+        if not entry:
+            with _expect(rec, "open"):
                 raw = _Raw(file, raw_mode, own)
-        else:
+    else:
+        with _expect(rec, "open"):
             raw = _Raw(file, raw_mode, closefd, opener=opener if opener is not None else _opener)
     try:
         with rec.lock:
             if _active is rec:
                 rec.issues.extend(pending)
-                if raw.writable():
-                    if rec.descriptor(raw.fileno()) is None:
-                        rec.untracked("open", raw.fileno())
+                if not isinstance(file, int) and raw.writable():
+                    if rec.use(raw.fileno()) is None:
+                        rec.untracked("open", raw.fileno(), rec.issues)
                     elif outside:
                         rec.issues.append(f"open: working directory changed while opening {file}")
         if buffering == 0:
@@ -1102,9 +1157,10 @@ def record(
             try:
                 run(root)
                 rec.wait_for_workers(before)
-            finally:
+            except BaseException:
                 with rec.lock:
                     _active = None
+                raise
         return rec.finish()
     finally:
         _lock.release()
