@@ -56,7 +56,7 @@ The states with k = N are also the states of a crash *after* `run` returned. `ch
 
 Two states are the same if the directory trees reachable from `root` are equal: same paths, same kinds, same contents. Each distinct state is checked once, reported with the fewest lost operations that produce it, then the earliest crash point.
 
-If there are more distinct states than `max_states` and none of those examined fails, the result is *inconclusive*, never a pass.
+If there are more distinct states than `max_states` and none of those examined fails, the result is *inconclusive*, never a pass. To make the examined ones count, the states without losses come first, then those in which all pending operations of every file, or of one file, are lost or persisted as size only, then all others. A failure found in this case is the first one in that order, not necessarily the simplest one.
 
 ## What the model does not cover
 

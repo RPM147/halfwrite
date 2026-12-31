@@ -111,6 +111,14 @@ def test_size_only_and_torn_write_lose_the_suffix() -> None:
     }
 
 
+def test_append_holes_keep_durable_prefix_and_later_blocks() -> None:
+    rec = _file(Write(1, 3, b"ab"), Write(1, 5, b"x"), Write(1, 6, b"yz"), initial=b"old")
+    by_data = {s.tree["f"]: s.lost for s in _states(rec, done=True)}
+    assert by_data[b"old\0\0xyz"] == {1: "lost"}
+    assert by_data[b"oldab\0yz"] == {2: "lost"}
+    assert by_data[b"oldabx"] == {3: "lost"}
+
+
 @pytest.mark.parametrize("offset,length,aligned", [(4095, 5, 1), (1, 8191, 4095), (9, 9000, 8183)])
 def test_cuts_strictly_inside_write(offset: int, length: int, aligned: int) -> None:
     rec = _file(Write(1, offset, b"a" * length))
@@ -254,10 +262,72 @@ def test_lazy_product_keeps_kill_and_prefers_single_losses() -> None:
 
 
 def test_candidate_limit_and_per_file_deduplication() -> None:
-    for count, complete in [(40, True), (50, False)]:
+    for count, complete in [(40, True), (49, True), (50, False)]:
         rec = _file(*([Write(1, 0, b"x")] * count), initial=b"x")
         result = enumerate_states(
             rec, models=("kill", "power"), max_states=1, metadata_durable_at_end=False, track_done=False
         )
         assert result.complete is complete
         assert len(result.states) == 1
+
+
+def test_repeated_previews_stop_without_ending_the_enumeration() -> None:
+    # The ordinary passes fit into the budget of 50 candidates, the repeated previews alone do not.
+    rec = _file(*[op for _ in range(6) for op in (Write(1, 0, b"x"), Rename(0, "f", 0, "f"))], initial=b"x")
+    result = enumerate_states(
+        rec, models=("power",), max_states=1, metadata_durable_at_end=False, track_done=False
+    )
+    assert result.complete and len(result.states) == 1
+
+
+def test_single_loss_improves_early_all_lost_witness() -> None:
+    rec = _file(Write(1, 0, b"old"), Write(1, 0, b"new"), Rename(0, "f", 0, "g"), initial=b"old")
+    for done in (False, True):
+        state = next(s for s in _states(rec, done=done) if s.tree == {"g": b"old"})
+        assert state == CrashState("power", 3, done, {"g": b"old"}, {2: "lost"})
+
+
+@pytest.mark.parametrize("durable", [True, False])
+def test_early_losses_for_each_layout_and_file(durable: bool) -> None:
+    rec = Recording(
+        {1: b"", 2: b""},
+        {0: {"a": 1, "b": 2}},
+        (
+            Write(1, 0, b"AA"),
+            Write(1, 2, b"BB"),
+            Rename(0, "a", 0, "c"),
+            Write(2, 0, b"CC"),
+            Write(2, 2, b"DD"),
+        ),
+    )
+    result = enumerate_states(
+        rec, models=("power",), max_states=20, metadata_durable_at_end=durable, track_done=True
+    )
+    assert not result.complete
+    for name in ("a", "c"):
+        for a, b, losses, reason in [
+            (b"", b"", [1, 2, 4, 5], "lost"),
+            (bytes(4), bytes(4), [1, 2, 4, 5], "size only"),
+            (b"", b"CCDD", [1, 2], "lost"),
+            (b"AABB", b"", [4, 5], "lost"),
+        ]:
+            state = next(s for s in result.states if s.tree == {name: a, "b": b})
+            if name == "a" and durable:
+                assert not state.done
+            else:
+                lost = dict.fromkeys(losses, reason)
+                if name == "a":
+                    lost[3] = "lost"
+                assert state.done_witness == CrashState("power", 5, True, state.tree, lost)
+
+
+def test_metadata_and_end_before_early_holes() -> None:
+    rec = _file(*(Write(1, i * 2, b"ab") for i in range(10)), Rename(0, "f", 0, "g"), Write(1, 20, b"xy"))
+    result = enumerate_states(
+        rec, models=("power",), max_states=55, metadata_durable_at_end=False, track_done=False
+    )
+    assert not result.complete
+    trees = [s.tree for s in result.states]
+    assert {"g": b"ab" * 9 + b"a"} in trees
+    assert {"g": b"ab" * 10 + b"x"} in trees
+    assert trees.index({"g": b""}) < trees.index({"g": b"ab" * 9 + b"a"})

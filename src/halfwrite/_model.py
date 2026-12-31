@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from ._errors import UntrackedIOError
 from ._ops import (
@@ -11,6 +12,7 @@ from ._ops import (
     Link,
     Op,
     Recording,
+    Rename,
     SyncAll,
     SyncDir,
     SyncFile,
@@ -176,9 +178,12 @@ def _variants(base: bytes, pending: _Pending, limit: int) -> list[_Variant]:
 
     data = size = base
     writes = 0
+    appends: list[Write] = []
     add(_Variant(base, n, 0))
     for j, (_, op) in enumerate(pending):
         if isinstance(op, Write):
+            if op.offset == len(data):
+                appends.append(op)
             length = len(op.data)
             boundary = (op.offset + length - 1) // 4096 * 4096 - op.offset
             for cut in (length // 2, boundary):
@@ -194,6 +199,16 @@ def _variants(base: bytes, pending: _Pending, limit: int) -> list[_Variant]:
         add(_Variant(data, n - j - 1, j + 1))
         if len(best) > limit:
             break
+
+    # For consecutive appends, the next write fills a missed block with zeros.
+    # Use the final content instead of replaying every suffix for every hole.
+    if len(appends) == n and len(best) <= limit:
+        view = memoryview(data)
+        for j, block in enumerate(appends[:-1]):
+            end = block.offset + len(block.data)
+            hole = b"".join((view[: block.offset], bytes(len(block.data)), view[end:]))
+            add(_Variant(hole, 1, j, "hole"))
+        return sorted(best.values(), key=lambda v: v.count)
 
     # Equal hole outcomes stay equal through every subsequent operation.
     holes: dict[bytes, int] = {}
@@ -255,6 +270,36 @@ def _combinations(
                     del selected[nodes[parent]]
 
 
+def _extremes(
+    disk: _Disk, sizes: dict[int, bytes], k: int, done: bool, durable: bool
+) -> Iterator[CrashState]:
+    for paths, metadata in disk.layouts():
+        eligible = done and (not durable or not metadata)
+        pending = {path: node for path, node in paths.items() if node in disk.pending}
+        tree = {path: disk.files.get(node) for path, node in paths.items()}
+        if not pending:
+            if metadata:
+                yield CrashState("power", k, eligible, tree, metadata.copy())
+            continue
+
+        for contents, reason in ((disk.durable, "lost"), (sizes, "size only")):
+            outcome = tree.copy()
+            lost = metadata.copy()
+            for path, node in pending.items():
+                outcome[path] = contents[node]
+                for i, op in disk.pending[node]:
+                    if reason == "lost" or isinstance(op, Write):
+                        lost[i] = reason
+            yield CrashState("power", k, eligible, outcome, lost)
+
+        if len(pending) > 1:
+            for path, node in pending.items():
+                if metadata or disk.durable[node] != tree[path]:
+                    lost = metadata.copy()
+                    lost.update((i, "lost") for i, _ in disk.pending[node])
+                    yield CrashState("power", k, eligible, {**tree, path: disk.durable[node]}, lost)
+
+
 def _power(disk: _Disk, k: int, done: bool, durable: bool, limit: int, single: bool) -> Iterator[CrashState]:
     for paths, metadata in disk.layouts():
         eligible = done and (not durable or not metadata)
@@ -304,46 +349,76 @@ def enumerate_states(
 ) -> Enumeration:
     validate(models, max_states)
 
-    def candidates() -> Iterator[CrashState]:
+    def lossless() -> Iterator[CrashState]:
         # Both models allow the lossless trace. Reserve space for it first.
         model = "kill" if "kill" in models else "power"
-        n = len(recording.ops)
         disk = _Disk(recording)
         yield CrashState(model, 0, track_done and n == 0, disk.tree(), {})
         for k, op in enumerate(recording.ops, 1):
             disk.step(k, op)
             yield CrashState(model, k, track_done and k == n, disk.tree(), {})
-        if "power" not in models:
-            return
-        # A large product early in the trace should not crowd out a later single loss.
-        for single in (True, False):
+
+    def power(phase: Literal["extremes", "single", "full"]) -> Iterator[CrashState]:
+        # Visit publication points first without keeping a disk snapshot for every k.
+        for priority in (True, False):
             disk = _Disk(recording)
+            sizes: dict[int, bytes] = {}
             for k, op in enumerate(recording.ops, 1):
                 disk.step(k, op)
+                if phase == "extremes" and isinstance(op, Write | Truncate):
+                    size = sizes[op.node] if len(disk.pending[op.node]) > 1 else disk.durable[op.node]
+                    if isinstance(op, Write):
+                        sizes[op.node] = size.ljust(op.offset + len(op.data), b"\0")
+                    else:
+                        sizes[op.node] = _apply(size, op)
+                if (k == n or isinstance(op, Link | Unlink | Rename)) != priority:
+                    continue
                 # Repeating an identical write/truncate cannot add outcomes here.
                 # Still retain it in pending: losing a later suffix must count it.
                 if k < n and k > 1 and isinstance(op, Write | Truncate) and op == recording.ops[k - 2]:
                     continue
-                yield from _power(disk, k, track_done and k == n, metadata_durable_at_end, max_states, single)
+                done = track_done and k == n
+                if phase == "extremes":
+                    yield from _extremes(disk, sizes, k, done, metadata_durable_at_end)
+                else:
+                    yield from _power(disk, k, done, metadata_durable_at_end, max_states, phase == "single")
 
     # The earliest simple explanation may predate the return from run.
+    n = len(recording.ops)
     found: dict[frozenset[tuple[str, bytes | None]], tuple[CrashState, CrashState | None]] = {}
-    complete = True
-    for count, state in enumerate(candidates(), 1):
-        key = frozenset(state.tree.items())
-        if count > 50 * max_states or (len(found) >= max_states and key not in found):
-            complete = False
-            break
-        best, done = found.get(key, (state, None))
-        if state.rank() < best.rank():
-            best = state
-        if state.done and (done is None or state.rank() < done.rank()):
-            done = state
-        found[key] = best, done
+    budget = 50 * max_states
+
+    def visit(candidates: Iterator[CrashState], *, previews: bool = False) -> bool:
+        nonlocal budget
+        repeats = budget
+        for state in candidates:
+            key = frozenset(state.tree.items())
+            if previews and key in found:
+                # The later passes visit these states again, so previews may stop early.
+                repeats -= 1
+                if repeats < 0:
+                    return True
+            else:
+                budget -= 1
+            if budget < 0 or (len(found) >= max_states and key not in found):
+                return False
+            best, done = found.get(key, (state, None))
+            # Prefer the ordinary variant's explanation on a tie with a preview.
+            if state.rank() <= best.rank():
+                best = state
+            if state.done and (done is None or state.rank() <= done.rank()):
+                done = state
+            found[key] = best, done
+        return True
+
+    complete = visit(lossless())
+    if complete and "power" in models:
+        complete = visit(power("extremes"), previews=True) and visit(power("single")) and visit(power("full"))
 
     states = [
         replace(best, done=True, done_witness=done) if done is not None else best
         for best, done in found.values()
     ]
-    states.sort(key=CrashState.rank)
+    if complete:
+        states.sort(key=CrashState.rank)
     return Enumeration(states, complete)

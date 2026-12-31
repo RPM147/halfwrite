@@ -268,6 +268,37 @@ def test_a_limited_enumeration_is_sound_and_says_so(rec, limit):
         assert not result.complete
 
 
+def explained(rec, k, lost):
+    """The tree that remains if exactly the operations in `lost` are damaged as described."""
+    done_ops = list(enumerate(rec.ops[:k], 1))
+    meta = [op for i, op in done_ops if is_metadata(op) and i not in lost]
+    files = {node: data for node, data in rec.files.items()}
+    for i, op in done_ops:
+        if isinstance(op, Write | Truncate):
+            content, reason = files.get(op.node, b""), lost.get(i)
+            if reason is None:
+                content = persist(content, op)
+            elif reason == "size only":
+                content = size_only(content, [op])
+            elif reason.startswith("torn at "):
+                content = write(content, op.offset, op.data[: int(reason.split()[2])])
+            else:
+                assert reason == "lost"
+            files[op.node] = content
+    return frozenset(next(trees(directories_after(rec, meta), lambda node: [files.get(node, b"")])))
+
+
+@settings(max_examples=600, deadline=None)
+@given(recordings(), st.sampled_from([3, 12, 10**6]), st.booleans())
+def test_every_witness_explains_its_state(rec, limit, durable):
+    result = enumerate_states(rec, models=("kill", "power"), max_states=limit,
+                              metadata_durable_at_end=durable, track_done=True)
+    for state in result.states:
+        for witness in filter(None, (state, state.done_witness)):
+            assert explained(rec, witness.crash_after, witness.lost) == frozenset(state.tree.items())
+            assert witness.model == "power" or not witness.lost
+
+
 def test_check_done_does_not_hide_the_simplest_witness():
     """Tracking crashes after run returned must not change how a state is explained."""
     rec = Recording({1: b"old"}, {ROOT: {"cfg": 1}}, (Truncate(1, 0), Write(1, 0, b"ab"), Write(1, 2, b"cd")))
