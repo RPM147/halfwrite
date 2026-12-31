@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import io
 import mmap
+import operator
 import os
 import shutil
 import stat
@@ -15,9 +16,11 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
+from importlib import import_module
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from urllib.parse import unquote_to_bytes
 
 from ._errors import UnsupportedOperationError, UntrackedIOError
 from ._ops import (
@@ -64,14 +67,37 @@ def _stat(path: Any, dir_fd: int | None = None) -> os.stat_result | None:
 def _stored(path: Path) -> Path:
     # realpath expands Windows short names. On case-insensitive POSIX volumes
     # it preserves the spelling supplied by the caller.
-    resolved = Path(os.path.realpath(path))
+    try:
+        resolved = Path(os.path.realpath(path, strict=True))
+    except FileNotFoundError:
+        # Creation commonly names a missing final component.
+        resolved = Path(os.path.realpath(path))
+    if os.name == "nt":
+        name = str(resolved)
+        if name.startswith(("\\\\?\\", "\\\\.\\")):
+            tail = name[4:]
+            if tail[:4].upper() == "UNC\\":
+                return Path("\\\\" + tail[4:])
+            if len(tail) >= 3 and tail[1:3] == ":\\":
+                return Path(tail)
+            if name.startswith("\\\\?\\"):
+                raise ValueError(f"unknown Windows namespace {name}")
     if sys.platform == "darwin":
         current = Path(resolved.anchor)
         for part in resolved.parts[1:]:
             child = current / part
             try:
                 if child.exists() and part not in os.listdir(current):
-                    child = next((p for p in current.iterdir() if p.samefile(child)), child)
+                    for candidate in current.iterdir():
+                        try:
+                            if not candidate.is_symlink() and candidate.samefile(child):
+                                child = candidate
+                                break
+                        except OSError:
+                            # A dangling or inaccessible sibling says nothing about child.
+                            continue
+                    else:
+                        raise OSError(f"cannot recover stored spelling of {child}")
             except PermissionError:
                 # macOS temp directories can have search-only ancestors.
                 pass
@@ -90,6 +116,7 @@ class _Recorder:
         self.start, self.nodes = initial(snapshot(root, self.issues))
         self.paths = {node: path for path, node in self.nodes.items()}
         self.fds: dict[int, _Descriptor] = {}
+        self.detached: dict[tuple[int, int], str] = {}
 
     def emit(self, op: Op) -> None:
         if threading.get_ident() != self.thread:
@@ -109,41 +136,62 @@ class _Recorder:
             self.fds.pop(fd, None)
         return None
 
-    def path(self, value: Any, dir_fd: int | None = None) -> str | None:
-        if isinstance(value, int):
-            entry = self.descriptor(value)
-            if entry:
-                return self.paths[entry.node]
-            # A descriptor opened before run can bypass the open audit event.
-            try:
-                info = os.fstat(value)
-            except (OSError, OverflowError):
-                return None
-            if stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode):
-                for name in self.nodes:
-                    candidate = _stat(self.root / name)
-                    if candidate and os.path.samestat(info, candidate):
-                        return name
-            return None
+    def _fd_path(self, fd: int) -> str | None:
+        entry = self.descriptor(fd)
+        if entry:
+            return self.paths[entry.node]
+        # A descriptor opened before run can bypass the open audit event.
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode):
+            if not info.st_nlink:
+                return self.detached.get((info.st_dev, info.st_ino))
+            for name in self.nodes:
+                if os.path.samestat(info, os.stat(self.root / name)):
+                    return name
+        return None
+
+    def _directory(self, fd: int) -> Path:
+        entry = self.descriptor(fd)
+        if entry:
+            return self.root / self.paths[entry.node]
+        if sys.platform.startswith("linux"):
+            directory = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        elif sys.platform == "darwin":
+            fcntl = import_module("fcntl")
+            data = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            directory = Path(os.fsdecode(data.split(b"\0", 1)[0]))
+        else:
+            name = self._fd_path(fd)
+            if name is None:
+                raise OSError("unknown directory")
+            directory = self.root / name
+        if not directory.is_absolute() or not os.path.samestat(directory.stat(), os.fstat(fd)):
+            raise OSError("invalid directory descriptor path")
+        return directory
+
+    def path(self, value: Any, dir_fd: int | None = None, *, call: str | None = None) -> str | None:
         try:
+            if isinstance(value, int):
+                return self._fd_path(value)
             path = Path(os.fsdecode(value))
-            if dir_fd is not None and dir_fd != -1 and not path.is_absolute():
-                directory = self.descriptor(dir_fd)
-                if directory:
-                    path = self.root / self.paths[directory.node] / path
-                elif sys.platform.startswith("linux"):
-                    path = Path(os.readlink(f"/proc/self/fd/{dir_fd}")) / path
-                else:
-                    # A descriptor opened before recording may designate the root.
-                    base = self.path(dir_fd)
-                    if base is not None:
-                        path = self.root / base / path
+            if dir_fd is not None and not path.is_absolute():
+                path = self._directory(dir_fd) / path
             resolved = _stored(path)
+            if not resolved.is_absolute():
+                raise ValueError("expected absolute path")
             if resolved.is_relative_to(self.root):
                 return "/".join(resolved.relative_to(self.root).parts)
             return None
-        except (ValueError, TypeError, OSError, RuntimeError):
+        except (ValueError, TypeError, OSError, RuntimeError, OverflowError, AttributeError) as exc:
+            if call:
+                base = f" dir_fd={dir_fd}" if dir_fd is not None else ""
+                self.issues.append(f"{call}{base}: cannot resolve {value!r}: {exc}")
             return None
+
+    def untracked(self, call: str, fd: int) -> None:
+        path = self.path(fd, call=call)
+        if path is not None:
+            self.issues.append(f"{call}: untracked descriptor for {self.root / path}; open in run")
 
     def node(self, path: str, call: str) -> int | None:
         node = self.nodes.get(path)
@@ -163,7 +211,7 @@ class _Recorder:
         self.emit(Link(directory, name, node, is_dir, path))
         return node
 
-    def metadata(self, call: str, src: str, dst: str | None = None) -> None:
+    def metadata(self, call: str, src: str, dst: str | None = None, before: str | None = None) -> None:
         if not src or dst == "":
             self.issues.append(f"{call}: leave the recording root {self.root} in place")
             return
@@ -182,23 +230,34 @@ class _Recorder:
             other = self.node(target, call)
             if other is None:
                 return
+            replaced = ""
+            if before and before != src and before != dst and before in self.nodes:
+                replaced = before.rpartition("/")[2]
+                del self.nodes[before]
             for path in list(self.nodes):
                 if path == src or path.startswith(src + "/"):
                     node = self.nodes.pop(path)
                     new = dst + path[len(src) :]
                     self.nodes[new] = node
                     self.paths[node] = new
-            self.emit(Rename(directory, name, other, leaf, src, dst))
+            self.emit(Rename(directory, name, other, leaf, replaced=replaced, path=src, dst_path=dst))
 
     def opened(self, fd: int, path: str, flags: int, before: os.stat_result | None) -> None:
-        info = os.fstat(fd)
+        try:
+            info = os.fstat(fd)
+        except OSError as exc:
+            if flags & _WRITE_FLAGS:
+                self.issues.append(f"os.open: cannot identify {path}: {exc}")
+            return
         if flags & getattr(os, "O_TEMPORARY", 0):
             self.issues.append(f"os.open O_TEMPORARY: {path}; use delete=False and unlink explicitly")
         tmpfile = getattr(os, "O_TMPFILE", 0)
         if tmpfile and flags & tmpfile == tmpfile:
             self.issues.append(f"os.open O_TMPFILE: {path}; use a named temporary file")
             return
-        if before is None:
+        if before is None and path in self.nodes and flags & _WRITE_FLAGS:
+            self.issues.append(f"os.open: cannot determine previous size of {path}")
+        if before is None and flags & os.O_CREAT and path not in self.nodes:
             node = self.link(path, False)
         else:
             node = self.nodes.get(path)
@@ -267,6 +326,34 @@ def _expect(event: str) -> Iterator[None]:
         _local.event = previous
 
 
+def _sqlite_path(database: Any) -> str | None:
+    name = os.fsdecode(database)
+    if name == ":memory:":
+        return None
+    if not name.startswith("file:"):
+        return name
+    # SQLite uses URI escapes, not form encoding. A literal '+' stays '+'.
+    raw, _, query = name[5:].partition("#")[0].partition("?")
+    if raw.startswith("//"):
+        host, slash, tail = raw[2:].partition("/")
+        if host not in ("", "localhost") or not slash:
+            raise ValueError("unknown SQLite file authority")
+        raw = "/" + tail
+    path = os.fsdecode(unquote_to_bytes(raw))
+    modes = []
+    for option in query.split("&"):
+        key, _, value = option.partition("=")
+        if unquote_to_bytes(key) == b"mode":
+            modes.append(unquote_to_bytes(value))
+    if path == ":memory:" or modes == [b"memory"]:
+        return None
+    if not path or "\0" in path or path.startswith("//"):
+        raise ValueError("ambiguous SQLite URI")
+    if os.name == "nt" and path.startswith("/") and path[2:3] == ":":
+        path = path[1:]
+    return path
+
+
 def _audit(event: str, args: tuple[Any, ...]) -> None:
     rec = _active
     if rec is None:
@@ -274,7 +361,16 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
     if getattr(_local, "event", None) == event:
         _local.event = None
         return
+    if event == "socket.connect":
+        server = getattr(sys.modules.get("multiprocessing.forkserver"), "_forkserver", None)
+        address = getattr(server, "_forkserver_address", None)
+        if address is None or args[1] != address:
+            return
+        event = "multiprocessing.forkserver"
     if event in (
+        "multiprocessing.forkserver",
+        "_winapi.CreateProcess",
+        "_posixsubprocess.fork_exec",
         "subprocess.Popen",
         "os.system",
         "os.exec",
@@ -289,12 +385,28 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
     if event == "open":
         if not args[2] & _WRITE_FLAGS:
             return
+        # Native os.open omits dir_fd from its audit event. Only our wrapper
+        # knows the base of a relative low-level open.
+        if (
+            os.name == "posix"
+            and args[1] is None
+            and isinstance(args[0], (str, bytes))
+            and not os.path.isabs(args[0])
+        ):
+            rec.issues.append(f"open: unknown dir_fd for {args[0]!r}; use os.open or an absolute path")
+            return
     elif event == "mmap.__new__":
-        if args[2] in (mmap.ACCESS_READ, mmap.ACCESS_COPY):
+        if args[0] == -1 or args[2] in (mmap.ACCESS_READ, mmap.ACCESS_COPY):
             return
     elif event == "sqlite3.connect":
-        if args[0] in (":memory:", b":memory:"):
+        try:
+            database = _sqlite_path(args[0])
+        except (TypeError, ValueError, OSError) as exc:
+            rec.issues.append(f"{event}: cannot resolve {args[0]!r}: {exc}")
             return
+        if database is None:
+            return
+        args = (database,)
     elif event not in (
         "os.rename",
         "os.remove",
@@ -313,7 +425,8 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
     elif event in ("os.remove", "os.rmdir", "os.mkdir"):
         paths = [(args[0], args[-1])]
     for value, directory in paths:
-        path = rec.path(value, directory)
+        # CPython uses -1 in audit payloads for an omitted dir_fd.
+        path = rec.path(value, None if directory == -1 else directory, call=event)
         if path is not None:
             hint = "use ordinary files" if event in ("os.symlink", "os.link") else "use open or os functions"
             rec.issues.append(f"{event} outside recorder: {rec.root / path}; {hint}")
@@ -324,21 +437,46 @@ def _path_call(
     rec: _Recorder, call: str, original: Callable[..., Any], args: tuple[Any, ...], kw: dict[str, Any]
 ) -> Any:
     rename = call in ("replace", "rename")
+    # Classify and execute the same name even for stateful PathLike objects.
+    for i, key in enumerate(("src", "dst") if rename else ("path",)):
+        value = args[i] if i < len(args) else kw.get(key)
+        if isinstance(value, os.PathLike):
+            if i < len(args):
+                args = (*args[:i], os.fspath(value), *args[i + 1 :])
+            else:
+                kw[key] = os.fspath(value)
     source = args[0] if args else kw.get("src" if rename else "path")
     target = (args[1] if len(args) > 1 else kw.get("dst")) if rename else None
     directory = kw.get("src_dir_fd" if rename else "dir_fd")
     other = kw.get("dst_dir_fd")
-    src = rec.path(source, directory)
-    dst = rec.path(target, other) if rename else None
-    if src is None and dst is None:
-        return original(*args, **kw)
     flags = (args[1] if len(args) > 1 else kw.get("flags", 0)) if call == "open" else 0
-    if (directory is not None or other is not None) and (call != "open" or flags & _WRITE_FLAGS):
+    modifying = f"os.{call}" if call != "open" or flags & _WRITE_FLAGS else None
+    src = rec.path(source, directory, call=modifying)
+    dst = rec.path(target, other, call=modifying) if rename else None
+    if src is None and dst is None:
+        if call == "open":
+            with _expect("open"):
+                return original(*args, **kw)
+        return original(*args, **kw)
+    if (directory is not None or other is not None) and modifying:
         rec.issues.append(f"os.{call} dir_fd: {source} {target or ''}; pass absolute paths")
     before = _stat(source, directory) if call == "open" else None
+    # An unlink can be lost in a power failure. Writes through pre-existing
+    # descriptors still matter even after the last name disappears.
+    removed = src if call in ("unlink", "remove", "rmdir") else None
+    if rename and dst != src:
+        removed = dst
+    if removed not in rec.nodes:
+        removed = None
+    previous = _stat(rec.root / removed) if removed else None
     event = {"replace": "os.rename", "unlink": "os.remove", "open": "open"}.get(call, "os." + call)
     with _expect(event):
         result = original(*args, **kw)
+    if removed:
+        if previous is None:
+            rec.issues.append(f"os.{call}: cannot identify removed entry {removed}")
+        else:
+            rec.detached[previous.st_dev, previous.st_ino] = removed
     if rename:
         if src is None or dst is None:
             rec.issues.append(
@@ -347,10 +485,17 @@ def _path_call(
             )
         else:
             # Query spelling after a case-only rename or replacement.
-            rec.metadata(call, src, rec.path(target, other) or dst)
+            after = rec.path(target, other, call=modifying)
+            if after is None:
+                rec.issues.append(f"os.{call}: lost destination {target}")
+            else:
+                rec.metadata(call, src, after, before=dst)
     elif src is not None:
         if call == "open":
-            rec.opened(result, rec.path(source, directory) or src, flags, before)
+            after = rec.path(source, directory, call=modifying)
+            if after is None and modifying:
+                rec.issues.append(f"os.open: lost path {source}")
+            rec.opened(result, after or src, flags, before)
         elif call == "truncate":
             node = rec.node(src, call)
             if node is not None:
@@ -375,8 +520,20 @@ def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
             call == "truncate" and not isinstance(fd, int)
         ):
             return _path_call(rec, call, original, args, kw)
-        if call in ("copy_file_range", "splice"):
-            fd = args[1] if len(args) > 1 else kw.get("dst")
+        position = 1 if call in ("copy_file_range", "splice") else 0
+        key = "dst" if position else "fd"
+        if position:
+            fd = args[position] if len(args) > position else kw.get(key)
+        if not isinstance(fd, int) and (hasattr(fd, "__index__") or call in ("fsync", "fdatasync")):
+            fd = (
+                fd.fileno()
+                if call in ("fsync", "fdatasync") and hasattr(fd, "fileno")
+                else operator.index(fd)
+            )
+            if len(args) > position:
+                args = (*args[:position], fd, *args[position + 1 :])
+            else:
+                kw[key] = fd
         entry = rec.descriptor(fd) if isinstance(fd, int) else None
         if call in ("close", "dup", "dup2"):
             result = original(*args, **kw)
@@ -386,12 +543,11 @@ def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
                 rec.fds[result] = entry
             else:
                 rec.fds.pop(result, None)
+                rec.untracked(f"os.{call}", result)
             return result
         if entry is None:
             result = original(*args, **kw)
-            unknown = rec.path(fd) if isinstance(fd, int) else None
-            if unknown is not None:
-                rec.issues.append(f"os.{call}: untracked descriptor for {rec.root / unknown}; open in run")
+            rec.untracked(f"os.{call}", fd)
             return result
         path = rec.paths[entry.node]
         if call in ("write", "writev", "pwrite", "pwritev"):
@@ -419,7 +575,7 @@ def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
         elif call in ("truncate", "ftruncate"):
             with _expect("os.truncate"):
                 result = original(*args, **kw)
-            rec.emit(Truncate(entry.node, os.fstat(fd).st_size, path))
+            rec.emit(Truncate(entry.node, args[1] if len(args) > 1 else kw["length"], path))
         elif call in ("fsync", "fdatasync"):
             result = original(*args, **kw)
             sync = SyncDir if stat.S_ISDIR(entry.info.st_mode) else SyncFile
@@ -440,7 +596,10 @@ class _Raw(io.FileIO):
         fd = self.fileno()
         entry = rec.descriptor(fd)
         if entry is None:
-            return super().write(b)
+            count = super().write(b)
+            if count:
+                rec.untracked("write", fd)
+            return count
         data = bytes(memoryview(b))
         count = super().write(b)
         if count:
@@ -451,12 +610,14 @@ class _Raw(io.FileIO):
         rec = _active
         if rec is None or self.closed:
             return super().truncate(size)
-        entry = rec.descriptor(self.fileno())
-        if entry is None:
-            return super().truncate(size)
+        fd = self.fileno()
+        entry = rec.descriptor(fd)
         with _expect("os.truncate"):
             result = super().truncate(size)
-        rec.emit(Truncate(entry.node, result, rec.paths[entry.node]))
+        if entry is None:
+            rec.untracked("truncate", fd)
+        else:
+            rec.emit(Truncate(entry.node, result, rec.paths[entry.node]))
         return result
 
     def close(self) -> None:
@@ -484,7 +645,8 @@ def _open(
     rec = _active
     if rec is not None and not isinstance(file, int):
         file = os.fspath(file)
-    if rec is None or rec.path(file) is None:
+    modifying = "open" if any(c in mode for c in "wax+") else None
+    if rec is None or (opener is None and rec.path(file, call=modifying) is None):
         return _original_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
     binary = "b" in mode
     if len(set(mode)) != len(mode) or (binary and "t" in mode):
@@ -505,7 +667,7 @@ def _open(
         )
     try:
         if rec.descriptor(raw.fileno()) is None and raw.writable():
-            rec.issues.append(f"open: untracked opener for {file}; use os.open")
+            rec.untracked("open", raw.fileno())
         if buffering == 0:
             if not binary:
                 raise ValueError("can't have unbuffered text I/O")
@@ -547,6 +709,16 @@ def _aliases(functions: dict[int, Any]) -> Iterator[tuple[dict[str, Any], str, A
                 yield namespace, key, replacement
 
 
+def _watch_fork_exec(original: Callable[..., Any]) -> Callable[..., Any]:
+    # multiprocessing.spawn calls this directly without an audit event before 3.14.
+    @wraps(original)
+    def fork_exec(*args: Any, **kwargs: Any) -> Any:
+        _audit("_posixsubprocess.fork_exec", ())
+        return original(*args, **kwargs)
+
+    return fork_exec
+
+
 @contextmanager
 def _patches() -> Iterator[None]:
     saved: list[tuple[dict[str, Any], str, Any, Any]] = []
@@ -559,6 +731,11 @@ def _patches() -> Iterator[None]:
             namespace[name] = value
 
     try:
+        if os.name == "posix":
+            native = import_module("_posixsubprocess")
+            wrapped = _watch_fork_exec(native.fork_exec)
+            replacements[id(native.fork_exec)] = wrapped
+            patch(vars(native), "fork_exec", wrapped)
         for name in _OS:
             if name in vars(os):
                 original = vars(os)[name]
@@ -624,7 +801,11 @@ def record(
         if not _installed:
             sys.addaudithook(_audit)
             _installed = True
-        rec = _Recorder(_stored(root), on_op)
+        try:
+            location = _stored(root)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise UntrackedIOError(diagnostic(f"cannot resolve root {root}: {exc}")) from exc
+        rec = _Recorder(location, on_op)
         with _patches():
             _active = rec
             try:

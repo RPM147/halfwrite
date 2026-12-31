@@ -44,6 +44,8 @@ The cut points c of a write with `length` bytes at `offset` are `length // 2` an
 
 A write beyond the end of the file fills the gap with zero bytes. A truncate to a larger size extends with zero bytes.
 
+On a case-insensitive filesystem, a rename that replaces an entry with a different spelling removes the old spelling in the same atomic step.
+
 Data and metadata are not ordered relative to each other. That is why a rename can survive while the data of the renamed file does not.
 
 ### After `run` returned

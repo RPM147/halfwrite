@@ -62,6 +62,8 @@ def _hint(recording: Recording, state: CrashState, initial: Tree, done_check: bo
             del dirs[op.parent][op.name]
         elif isinstance(op, Rename):
             node = dirs[op.src_parent].pop(op.src_name)
+            if op.replaced:
+                del dirs[op.dst_parent][op.replaced]
             dirs[op.dst_parent][op.dst_name] = node
             if i not in state.lost and node in writes:
                 return f"sync {op.path or op.src_name} (flush, then os.fsync) before renaming it"

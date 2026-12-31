@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ._errors import CrashSafetyError, InconclusiveError, InvalidCheckError, StateLimitError
-from ._model import apply_ops, enumerate_states, validate
+from ._model import CrashState, apply_ops, enumerate_states, validate
 from ._ops import Tree
 from ._recorder import record
 from ._report import describe_error, failure_report
@@ -102,12 +102,10 @@ def check_crash_safety(
             metadata_durable_at_end=os.name == "nt",
             track_done=check_done is not None,
         )
-        for state in enumeration.states:
-            name = "check"
-            exc = _failure(parent, state.tree, check, name)
-            if exc is None and state.done and check_done is not None:
-                name = "check_done"
-                exc = _failure(parent, state.tree, check_done, name)
+
+        def verify(state: CrashState, callback: Callback, name: str) -> None:
+            __tracebackhide__ = True
+            exc = _failure(parent, state.tree, callback, name)
             if exc is not None:
                 # Checks can perform recovery or delete files. Preserve an untouched copy.
                 directory = _materialise(parent.parent, state.tree)
@@ -119,6 +117,14 @@ def check_crash_safety(
                 error = CrashSafetyError(message)
                 vars(error).update(report=message, state=state, state_dir=directory)
                 raise error from exc
+
+        for state in enumeration.states:
+            verify(state, check, "check")
+        if check_done is not None:
+            # Recovery in check may have changed the files, so start fresh.
+            witnesses = [s.done_witness for s in enumeration.states if s.done_witness is not None]
+            for witness in sorted(witnesses, key=CrashState.rank):
+                verify(witness, check_done, "check_done")
 
         if not enumeration.complete:
             raise StateLimitError(

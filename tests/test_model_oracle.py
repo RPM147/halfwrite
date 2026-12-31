@@ -27,6 +27,8 @@ def directories_after(rec, metadata):
             del dirs[op.parent][op.name]
         else:
             node = dirs[op.src_parent].pop(op.src_name)
+            if op.replaced:
+                del dirs[op.dst_parent][op.replaced]
             dirs[op.dst_parent][op.dst_name] = node
     return dirs
 
@@ -213,11 +215,20 @@ def recordings(draw):
                     continue
                 if old is not None and ((old in dirs) != (node in dirs) or dirs.get(old)):
                     continue
+                replaced = ""
                 dirs[parent].pop(name)
+                if old is not None and draw(st.booleans()):  # replaced under another spelling
+                    replaced = new
+                    del dirs[target][new]
+                    new = new.swapcase()
+                    if new in dirs[target]:
+                        new += "2"
+                    if new in dirs[target]:
+                        new = f"x{len(ops)}"
                 dirs[target][new] = node
                 if old is not None:
                     dirs.pop(old, None)
-                ops.append(Rename(parent, name, target, new))
+                ops.append(Rename(parent, name, target, new, replaced))
         elif kind == "syncdir":
             ops.append(SyncDir(parent))
         else:
@@ -234,6 +245,7 @@ def test_same_states_as_brute_force(rec, models, durable):
     assert result.complete
     assert {frozenset(s.tree.items()) for s in result.states} == everything
     assert {frozenset(s.tree.items()) for s in result.states if s.done} == done
+    assert all((s.done_witness is not None) == s.done for s in result.states)
 
     plain = enumerate_states(rec, models=models, max_states=10**6, metadata_durable_at_end=durable,
                              track_done=False)
@@ -254,6 +266,18 @@ def test_a_limited_enumeration_is_sound_and_says_so(rec, limit):
         assert found == everything
     if len(everything) > limit:
         assert not result.complete
+
+
+def test_check_done_does_not_hide_the_simplest_witness():
+    """Tracking crashes after run returned must not change how a state is explained."""
+    rec = Recording({1: b"old"}, {ROOT: {"cfg": 1}}, (Truncate(1, 0), Write(1, 0, b"ab"), Write(1, 2, b"cd")))
+    seen = []
+    for track in (False, True):
+        result = enumerate_states(rec, models=("kill", "power"), max_states=1000,
+                                  metadata_durable_at_end=False, track_done=track)
+        seen.append([(s.model, s.crash_after, s.tree, dict(s.lost)) for s in result.states])
+    assert seen[0] == seen[1]
+    assert [s[0] for s in seen[0][:4]] == ["kill"] * 4
 
 
 def test_the_oracle_itself_on_the_classic_bug():

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from itertools import product
 
 import pytest
 
+from halfwrite import UntrackedIOError
 from halfwrite._model import CrashState, apply_ops, enumerate_states
 from halfwrite._ops import (
     Link,
@@ -39,8 +41,11 @@ def _states(
     assert len(keys) == len(set(keys))
     ranks = [(len(s.lost), s.crash_after, s.model) for s in result.states]
     assert ranks == sorted(ranks)
+    assert all(s.done == (s.done_witness is not None) for s in result.states)
     if done:
-        return [s for s in result.states if s.done]
+        witnesses = [s.done_witness for s in result.states if s.done_witness is not None]
+        assert all(s.done and s.crash_after == len(rec.ops) for s in witnesses)
+        return sorted(witnesses, key=lambda s: (len(s.lost), s.crash_after, s.model))
     assert not any(s.done for s in result.states)
     return result.states
 
@@ -159,6 +164,60 @@ def test_replace_can_survive_without_data_and_restores_old_destination() -> None
     assert {t["f"] for t in _done(rec)} == {b"old", b"", b"x", b"\0"}
     assert _done(rec, durable=True) == [{"f": b"x"}, {"f": b""}, {"f": b"\0"}]
     assert {"f": b"old", "t": b"x"} in _done(rec)
+
+
+def test_rename_replaces_other_spelling_and_undo_restores_both_entries() -> None:
+    rec = Recording(
+        {1: b"new", 2: b"old"},
+        {0: {"temp": 1, "dir": 3}, 3: {"Config": 2}},
+        (Rename(0, "temp", 3, "config", replaced="Config"),),
+    )
+    before: Tree = {"temp": b"new", "dir": None, "dir/Config": b"old"}
+    after: Tree = {"dir": None, "dir/config": b"new"}
+    assert apply_ops(rec, 1) == after
+    assert [s.tree for s in _states(rec)] == [before, after]
+    assert _states(rec, done=True) == [
+        CrashState("kill", 1, True, after, {}),
+        CrashState("power", 1, True, before, {1: "lost"}),
+    ]
+    assert _done(rec, durable=True) == [after]
+
+
+def test_rename_cannot_ignore_an_unrecorded_destination() -> None:
+    rec = _file(Rename(0, "f", 0, "new", replaced="New"))
+    with pytest.raises(UntrackedIOError, match="missing entry"):
+        apply_ops(rec, 1)
+
+
+@pytest.mark.parametrize("limit", [4, 100])
+def test_tracking_done_keeps_overall_order_and_separate_witnesses(limit: int) -> None:
+    rec = _file(Truncate(1, 0), Write(1, 0, b"ab"), Write(1, 2, b"cd"), initial=b"old")
+    tracked = enumerate_states(
+        rec, models=("kill", "power"), max_states=limit, metadata_durable_at_end=True, track_done=True
+    )
+    assert tracked.complete == (limit == 100)
+    assert [replace(s, done=False, done_witness=None) for s in tracked.states] == _states(rec)[:limit]
+    assert all(s.done == (s.done_witness is not None) for s in tracked.states)
+    empty, partial, final = tracked.states[1:4]
+    assert final.done_witness == CrashState("kill", 3, True, {"f": b"abcd"}, {})
+    if tracked.complete:
+        assert empty.done_witness == CrashState("power", 3, True, {"f": b""}, {2: "lost", 3: "lost"})
+        assert partial.done_witness == CrashState("power", 3, True, {"f": b"ab"}, {3: "lost"})
+
+
+def test_best_done_witness_depends_on_metadata_durability() -> None:
+    rec = _file(
+        Unlink(0, "f"),
+        Link(0, "f", 2, False),
+        Write(2, 0, b"x"),
+        Write(2, 1, b"y"),
+        Write(2, 2, b"z"),
+    )
+    # The original and replacement files can both explain an empty f.
+    for durable, losses in [(False, {1, 2}), (True, {3, 4, 5})]:
+        witnesses = _states(rec, done=True, durable=durable)
+        empty = next(s for s in witnesses if s.tree == {"f": b""})
+        assert empty.lost == dict.fromkeys(losses, "lost")
 
 
 def test_no_op_write_counts_as_lost_and_kill_wins_ties() -> None:

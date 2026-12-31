@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from ._errors import UntrackedIOError
 from ._ops import (
     ROOT,
     Link,
@@ -27,11 +28,17 @@ _Undo = tuple[int, str, int | None]
 
 @dataclass(frozen=True)
 class CrashState:
+    """A tree's simplest witness. In results, done indicates a separate post-return witness."""
+
     model: str
     crash_after: int
     done: bool
     tree: Tree
     lost: Mapping[int, str]
+    done_witness: CrashState | None = None
+
+    def rank(self) -> tuple[int, int, str]:
+        return len(self.lost), self.crash_after, self.model
 
 
 @dataclass(frozen=True)
@@ -98,6 +105,10 @@ class _Disk:
                 src = self.dirs[op.src_parent].pop(op.src_name)
                 dest = self.dirs[op.dst_parent]
                 undo.append((op.src_parent, op.src_name, src))
+                if op.replaced:
+                    if op.replaced not in dest:
+                        raise UntrackedIOError(f"rename step {i} replaced missing entry {op.replaced!a}")
+                    undo.append((op.dst_parent, op.replaced, dest.pop(op.replaced)))
                 undo.append((op.dst_parent, op.dst_name, dest.get(op.dst_name)))
                 dest[op.dst_name] = src
             self.metadata.append((i, undo))
@@ -276,10 +287,6 @@ def _power(disk: _Disk, k: int, done: bool, durable: bool, limit: int, single: b
             yield CrashState("power", k, eligible, outcome, lost)
 
 
-def _rank(state: CrashState) -> tuple[int, int, str]:
-    return len(state.lost), state.crash_after, state.model
-
-
 def validate(models: Sequence[str], max_states: int) -> None:
     if not models or any(m not in ("kill", "power") for m in models):
         raise ValueError("models must contain 'kill', 'power', or both")
@@ -319,15 +326,24 @@ def enumerate_states(
                     continue
                 yield from _power(disk, k, track_done and k == n, metadata_durable_at_end, max_states, single)
 
-    found: dict[frozenset[tuple[str, bytes | None]], CrashState] = {}
+    # The earliest simple explanation may predate the return from run.
+    found: dict[frozenset[tuple[str, bytes | None]], tuple[CrashState, CrashState | None]] = {}
     complete = True
     for count, state in enumerate(candidates(), 1):
         key = frozenset(state.tree.items())
-        previous = found.get(key)
-        if count > 50 * max_states or (previous is None and len(found) >= max_states):
+        if count > 50 * max_states or (len(found) >= max_states and key not in found):
             complete = False
             break
-        # A shared representative must itself qualify for check_done.
-        if previous is None or (not state.done, _rank(state)) < (not previous.done, _rank(previous)):
-            found[key] = state
-    return Enumeration(sorted(found.values(), key=_rank), complete)
+        best, done = found.get(key, (state, None))
+        if state.rank() < best.rank():
+            best = state
+        if state.done and (done is None or state.rank() < done.rank()):
+            done = state
+        found[key] = best, done
+
+    states = [
+        replace(best, done=True, done_witness=done) if done is not None else best
+        for best, done in found.values()
+    ]
+    states.sort(key=CrashState.rank)
+    return Enumeration(states, complete)

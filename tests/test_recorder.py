@@ -706,3 +706,452 @@ record(Path(sys.argv[1]), _workload, on_op=stop)
             p.relative_to(root).as_posix(): None if p.is_dir() else p.read_bytes() for p in root.rglob("*")
         }
         assert actual == replay(replace(recording, ops=recording.ops[:n])), n
+
+
+@_windows
+@pytest.mark.parametrize("prefix", ["\\\\?\\", "//?/", "\\\\.\\"])
+@pytest.mark.parametrize("extended_root", [False, True])
+def test_device_prefix(tmp_path: Path, prefix: str, extended_root: bool) -> None:
+    path = tmp_path / "existing"
+    path.write_bytes(b"old")
+
+    def extended(p: Path) -> str:
+        return prefix + (p.as_posix() if prefix.startswith("/") else str(p))
+
+    def run(root: Path) -> None:
+        with open(str(path) if extended_root else extended(path), "r+b", buffering=0) as f:
+            f.write(b"bad")
+            f.seek(0)
+            f.write(b"old")
+
+    result = record(Path(extended(tmp_path)) if extended_root else tmp_path, run)
+    assert result.ops == (Write(1, 0, b"bad"), Write(1, 0, b"old"))
+
+
+@_windows
+def test_unc_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os.path, "realpath", lambda p, **kw: str(p))
+    assert _recorder._stored(Path(r"\\?\UNC\server\share\dir")) == Path(r"\\server\share\dir")
+
+
+@pytest.mark.parametrize("event", ["_winapi.CreateProcess", "_posixsubprocess.fork_exec"])
+def test_child_audit_events(tmp_path: Path, event: str) -> None:
+    with pytest.raises(UnsupportedOperationError, match=event):
+        record(tmp_path, lambda _: sys.audit(event))
+
+
+def test_import_multiprocessing_during_run(tmp_path: Path) -> None:
+    script = """
+import sys
+from pathlib import Path
+from halfwrite._recorder import record
+from halfwrite._errors import UnsupportedOperationError
+
+def run(root):
+    assert 'multiprocessing' not in sys.modules
+    import multiprocessing as mp
+    p = mp.get_context("spawn").Process(target=int)
+    p.start()
+    p.join(10)
+    assert p.exitcode == 0
+
+try:
+    record(Path(sys.argv[1]), run)
+except UnsupportedOperationError as exc:
+    assert "CreateProcess" in str(exc) or "fork_exec" in str(exc)
+else:
+    raise AssertionError('missed child')
+"""
+    subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=True, timeout=20)
+
+
+@pytest.mark.parametrize("kind", ["pool", "executor", "forkserver"])
+def test_child_workers(tmp_path: Path, kind: str) -> None:
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+
+    if kind == "forkserver" and kind not in mp.get_all_start_methods():
+        pytest.skip("no forkserver")
+    ctx: Any = mp.get_context("forkserver" if kind == "forkserver" else "spawn")
+    if kind == "forkserver":
+        warm = ctx.Process(target=int)
+        warm.start()
+        warm.join(10)
+        assert warm.exitcode == 0
+
+    def run(root: Path) -> None:
+        if kind == "pool":
+            with ctx.Pool(1) as pool:
+                assert pool.apply_async(int, ("42",)).get(10) == 42
+        else:
+            with ProcessPoolExecutor(max_workers=1, mp_context=ctx) as executor:
+                assert executor.submit(int, "42").result(10) == 42
+
+    with pytest.raises(UnsupportedOperationError, match="CreateProcess|fork_exec|forkserver"):
+        record(tmp_path, run)
+
+
+@pytest.mark.parametrize("inside", [True, False])
+def test_opener_redirect(tmp_path: Path, inside: bool) -> None:
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    actual, nominal = folder / "actual", tmp_path / "nominal"
+    if not inside:
+        actual, nominal = nominal, actual
+    actual.write_bytes(b"old")
+
+    def run(root: Path) -> None:
+        with open(nominal, "r+b", opener=lambda _, flags: os.open(actual, flags)) as stream:
+            assert stream.name == str(nominal)
+            stream.write(b"bad")
+            stream.seek(0)
+            stream.write(b"old")
+            stream.truncate(3)
+
+    result = record(folder, run)
+    expected = (Write(1, 0, b"bad"), Write(1, 0, b"old"), Truncate(1, 3))
+    assert result.ops == (expected if inside else ())
+    assert actual.read_bytes() == b"old" and not nominal.exists()
+
+
+def test_unresolved_audit_directory(tmp_path: Path) -> None:
+    with pytest.raises(UnsupportedOperationError, match="os.remove.*dir_fd"):
+        record(tmp_path, lambda _: sys.audit("os.remove", "missing", 1234567))
+
+
+@_posix
+def test_unresolved_dir_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "inside"
+    root.mkdir()
+    fd = os.open(tmp_path, os.O_RDONLY)
+    monkeypatch.chdir(tmp_path.parent)
+
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise OSError("no descriptor path")
+
+    if sys.platform == "darwin":
+        import fcntl
+
+        monkeypatch.setattr(fcntl, "fcntl", unavailable)
+    else:
+        monkeypatch.setattr(os, "readlink", unavailable)
+
+    def run(_: Path) -> None:
+        os.mkdir("inside/sub", dir_fd=fd)
+        os.rmdir("inside/sub", dir_fd=fd)
+
+    try:
+        with pytest.raises(UnsupportedOperationError, match="dir_fd"):
+            record(root, run)
+    finally:
+        os.close(fd)
+
+
+@_posix
+def test_resolved_parent_dir_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "inside"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path.parent)
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        record(root, lambda _: os.mkdir("sibling", dir_fd=fd))
+        with pytest.raises(UnsupportedOperationError, match="dir_fd"):
+            record(root, lambda _: os.mkdir("inside/sub", dir_fd=fd))
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_sqlite_file_uri(tmp_path: Path, relative: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path.parent)
+    root = tmp_path / "my folder"
+    root.mkdir()
+    path = root / "my db"
+    path.touch()
+    uri = "file:" + path.relative_to(Path.cwd()).as_posix().replace(" ", "%20") if relative else path.as_uri()
+    with pytest.raises(UnsupportedOperationError, match="sqlite3.connect.*my db"):
+        record(root, lambda _: sqlite3.connect(uri + "?mode=rw#fragment", uri=True).close())
+
+
+def test_sqlite_memory_and_outside(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def run(root: Path) -> None:
+        for uri in (
+            ":memory:",
+            "file::memory:?cache=shared",
+            "file:mem?mode=memory",
+            (root.parent / "outside").as_uri(),
+        ):
+            sqlite3.connect(uri, uri=True).close()
+
+    assert not record(tmp_path, run).ops
+
+
+def test_unknown_sqlite_location(tmp_path: Path) -> None:
+    with pytest.raises(UnsupportedOperationError, match="sqlite3.connect"):
+        record(tmp_path, lambda _: sys.audit("sqlite3.connect", "file://unknown-host/path/db"))
+
+
+def test_replace_spelling(tmp_path: Path) -> None:
+    (tmp_path / "Config.json").write_bytes(b"old")
+    if not (tmp_path / "config.json").exists():
+        pytest.skip("case-sensitive volume")
+    (tmp_path / "tmp").write_bytes(b"new")
+    result = record(tmp_path, lambda root: os.replace(root / "tmp", root / "config.json"))
+    actual = next(tmp_path.iterdir()).name
+    assert result.ops == (
+        Rename(0, "tmp", 0, actual, replaced="Config.json" if actual == "config.json" else ""),
+    )
+    assert replay(result) == {actual: b"new"}
+
+
+def test_replay_replaced_spelling() -> None:
+    from halfwrite._ops import Recording
+
+    op = Rename(0, "tmp", 0, "config", replaced="Config")
+    assert replay(Recording({1: b"x", 2: b"y"}, {0: {"Config": 1, "tmp": 2}}, (op,))) == {"config": b"y"}
+
+
+@pytest.mark.parametrize("action", ["write", "truncate", "dup", "dup2"])
+def test_untracked_handle(tmp_path: Path, action: str) -> None:
+    handles: list[Any] = []
+    record(tmp_path, lambda root: handles.append(open(root / "held", "w+b", buffering=0)))
+
+    with handles[0] as handle:
+        handle.write(b"a")
+        handle.seek(0)
+
+        def run(root: Path) -> None:
+            if action == "write":
+                handle.write(b"a")
+            elif action == "truncate":
+                handle.truncate(1)
+            elif action == "dup":
+                os.close(os.dup(handle.fileno()))
+            else:
+                with open(os.devnull, "wb") as other:
+                    os.dup2(handle.fileno(), other.fileno())
+
+        with pytest.raises(UnsupportedOperationError, match=f"{action}.*untracked descriptor.*held"):
+            record(tmp_path, run)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS case resolution")
+def test_dangling_sibling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "Folder"
+    root.mkdir()
+    lower = tmp_path / "folder"
+    if not lower.exists():
+        pytest.skip("case-sensitive volume")
+    broken = tmp_path / "dangling"
+    broken.symlink_to(tmp_path / "missing")
+    original = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda p: iter([broken, root]) if p == tmp_path else original(p))
+    assert _recorder._stored(lower) == root.resolve()
+
+
+@pytest.mark.parametrize("audit", [True, False])
+def test_unknown_path_classification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit: bool) -> None:
+    original = _recorder._stored
+    p = tmp_path / "uncertain"
+    p.write_bytes(b"a")
+
+    def fail(path: Path) -> Path:
+        if path == p:
+            raise PermissionError("cannot resolve")
+        return original(path)
+
+    monkeypatch.setattr(_recorder, "_stored", fail)
+
+    def run(root: Path) -> None:
+        assert p.read_bytes() == b"a"
+        if audit:
+            sys.audit("os.remove", str(p), -1)
+        else:
+            with open(p, "r+b") as f:
+                f.write(b"a")
+
+    with pytest.raises(UnsupportedOperationError, match="uncertain"):
+        record(tmp_path, run)
+
+
+def test_unclassifiable_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = os.fstat
+    with open(tmp_path / "fd", "w+b") as f:
+        f.write(b"x")
+        f.seek(0)
+        target = f.fileno()
+
+        def fail(fd: int) -> os.stat_result:
+            if fd == target:
+                raise OSError("cannot identify")
+            return original(fd)
+
+        monkeypatch.setattr(os, "fstat", fail)
+        with pytest.raises(UnsupportedOperationError, match="os.write"):
+            record(tmp_path, lambda root: os.write(f.fileno(), b"x"))
+
+
+def test_active_forkserver_address(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    server = ModuleType("multiprocessing.forkserver")
+    vars(server)["_forkserver"] = SimpleNamespace(_forkserver_address="/tmp/test-forkserver")
+    monkeypatch.setitem(sys.modules, server.__name__, server)
+    record(tmp_path, lambda root: sys.audit("socket.connect", None, "/tmp/ordinary"))
+    with pytest.raises(UnsupportedOperationError, match="forkserver"):
+        record(tmp_path, lambda root: sys.audit("socket.connect", None, "/tmp/test-forkserver"))
+
+
+def test_descriptor_stat_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "data"
+    path.write_bytes(b"a")
+    original = os.stat
+
+    def fail(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if p == path:
+            raise PermissionError("no identity")
+        return original(p, *args, **kwargs)
+
+    with open(path, "r+b") as f:
+
+        def run(_: Path) -> None:
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "stat", fail)
+                os.write(f.fileno(), b"a")
+
+        with pytest.raises(UnsupportedOperationError, match="os.write"):
+            record(tmp_path, run)
+
+
+def test_index_descriptor(tmp_path: Path) -> None:
+    class Handle:
+        def __index__(self) -> int:
+            return f.fileno()
+
+    with open(tmp_path / "data", "w+b") as f:
+        f.write(b"a")
+        f.seek(0)
+        fd: Any = Handle()
+        with pytest.raises(UnsupportedOperationError, match="os.write"):
+            record(tmp_path, lambda _: os.write(fd, b"a"))
+
+
+def test_fsync_file_object(tmp_path: Path) -> None:
+    sub = tmp_path / "in"
+    sub.mkdir()
+
+    def run(root: Path) -> None:
+        for folder in (root, root.parent):
+            with open(folder / "data", "wb") as f:
+                handle: Any = f
+                os.fsync(handle)
+
+    assert record(sub, run).ops == (Link(0, "data", 1, False), SyncFile(1))
+
+
+def test_open_identity_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = tmp_path / "existing"
+    p.touch()
+
+    def fail(fd: int) -> os.stat_result:
+        raise OSError("cannot identify")
+
+    def run(root: Path) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fstat", fail)
+            fd = os.open(p, os.O_WRONLY)
+            os.close(fd)
+
+    with pytest.raises(UnsupportedOperationError, match="os.open.*existing"):
+        record(tmp_path, run)
+
+
+@_posix
+def test_preopened_unlinked_descriptor(tmp_path: Path) -> None:
+    path = tmp_path / "data"
+    with open(path, "wb") as f:
+
+        def run(root: Path) -> None:
+            path.unlink()
+            os.write(f.fileno(), b"would matter if unlink is lost")
+
+        with pytest.raises(UnsupportedOperationError, match="os.write.*data"):
+            record(tmp_path, run)
+
+
+@_posix
+def test_outside_relative_open_dir_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sub = tmp_path / "root"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+
+        def run(root: Path) -> None:
+            file = os.open("sibling", os.O_CREAT | os.O_WRONLY, dir_fd=fd)
+            os.close(file)
+
+        assert not record(sub, run).ops
+    finally:
+        os.close(fd)
+
+
+@_posix
+def test_unwrapped_relative_open_without_audited_dir_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path)
+    bypass = os.open
+    (root / "data").touch()
+    fd = os.open(root, os.O_RDONLY)
+    try:
+        with pytest.raises(UnsupportedOperationError, match="open.*dir_fd"):
+            record(root, lambda _: os.close(bypass("data", os.O_WRONLY, dir_fd=fd)))
+    finally:
+        os.close(fd)
+
+
+def test_unknown_size_before_truncate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "data"
+    path.write_bytes(b"a")
+
+    def run(root: Path) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(_recorder, "_stat", lambda *args: None)
+            fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
+        try:
+            os.write(fd, b"a")
+        finally:
+            os.close(fd)
+
+    with pytest.raises(UnsupportedOperationError, match="os.open.*data"):
+        record(tmp_path, run)
+
+
+def test_pathlike_converted_once(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    inside = root / "inside"
+    outside.write_bytes(b"outside")
+    inside.write_bytes(b"inside")
+
+    class ChangingPath:
+        calls = 0
+
+        def __fspath__(self) -> str:
+            self.calls += 1
+            return str(outside if self.calls == 1 else inside)
+
+    name = ChangingPath()
+
+    def run(folder: Path) -> None:
+        fd = os.open(name, os.O_WRONLY | os.O_TRUNC)
+        os.close(fd)
+
+    assert not record(root, run).ops
+    assert name.calls == 1 and outside.read_bytes() == b"" and inside.read_bytes() == b"inside"

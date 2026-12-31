@@ -78,6 +78,8 @@ def replay(recording: Recording) -> Tree:
         elif isinstance(op, Unlink):
             del dirs[op.parent][op.name]
         elif isinstance(op, Rename):
+            if op.replaced:
+                del dirs[op.dst_parent][op.replaced]
             dirs[op.dst_parent][op.dst_name] = dirs[op.src_parent].pop(op.src_name)
         elif isinstance(op, (Truncate, Write)):
             data = files[op.node]

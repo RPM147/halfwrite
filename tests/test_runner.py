@@ -18,13 +18,18 @@ from halfwrite import (
 )
 from halfwrite.__main__ import main
 from halfwrite._model import CrashState
-from halfwrite._ops import Link, Recording, Truncate, Write
+from halfwrite._ops import Link, Recording, Rename, Truncate, Write
 from halfwrite._report import failure_report
 
 SAVE = Recording(
     {1: b"old"},
     {0: {"f": 1}},
     (Truncate(1, 0, "f"), Write(1, 0, b"new", "f")),
+)
+SPLIT_SAVE = Recording(
+    {1: b"old"},
+    {0: {"f": 1}},
+    (Truncate(1, 0, "f"), Write(1, 0, b"ab", "f"), Write(1, 2, b"cd", "f")),
 )
 
 
@@ -186,6 +191,65 @@ def test_done_failure_and_false_return(tmp_path: Path, monkeypatch: pytest.Monke
     state = vars(caught.value)["state"]
     assert state.done and state.model == "power" and state.crash_after == 2
     assert "hint:" not in str(caught.value)
+
+
+def test_check_with_done_reports_kill_and_keeps_truncate_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub(monkeypatch, SPLIT_SAVE)
+    with pytest.raises(CrashSafetyError, match="process kill after step 1 of 3") as caught:
+        check_crash_safety(_pass, lambda root: bool(_read(root)), check_done=_pass, workdir=tmp_path)
+    state = vars(caught.value)["state"]
+    assert state.lost == {} and state.done
+    assert "os.replace" in str(caught.value)
+
+
+def test_later_check_failure_wins_before_any_done_crash_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub(monkeypatch, SPLIT_SAVE)
+    done_calls: list[bytes] = []
+
+    def done(root: Path) -> bool:
+        done_calls.append(_read(root))
+        return _read(root) == b"abcd"
+
+    with pytest.raises(CrashSafetyError, match="check returned False") as caught:
+        check_crash_safety(_pass, lambda root: _read(root) != b"a", check_done=done, workdir=tmp_path)
+    assert done_calls == [b"abcd"]  # Only the no-crash baseline.
+    assert vars(caught.value)["state"].tree == {"f": b"a"}
+
+
+def test_done_failure_uses_fewest_post_return_losses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub(monkeypatch, SPLIT_SAVE)
+
+    def check(root: Path) -> None:
+        (root / "f").unlink()
+
+    with pytest.raises(CrashSafetyError, match="power loss after step 3 of 3") as caught:
+        check_crash_safety(
+            _pass, check, check_done=lambda root: _read(root) not in (b"", b"ab"), workdir=tmp_path
+        )
+    assert vars(caught.value)["state"] == CrashState("power", 3, True, {"f": b"ab"}, {3: "lost"})
+    assert _read(vars(caught.value)["state_dir"]) == b"ab"
+
+
+def test_rename_hint_and_kept_tree_use_destination_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = Recording(
+        {1: b"old", 2: b""},
+        {0: {"Config": 1, "temp": 2}},
+        (Write(2, 0, b"new", "temp"), Rename(0, "temp", 0, "config", replaced="Config")),
+    )
+    _stub(monkeypatch, rec)
+
+    def check(root: Path) -> bool:
+        return all(p.read_bytes() for p in root.iterdir() if p.name == "config")
+
+    with pytest.raises(CrashSafetyError, match="hint: sync temp") as caught:
+        check_crash_safety(_pass, check, workdir=tmp_path)
+    assert [p.name for p in vars(caught.value)["state_dir"].iterdir()] == ["config"]
 
 
 def test_platform_done_metadata_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

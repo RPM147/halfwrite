@@ -54,6 +54,9 @@ class Rename:
     src_name: str
     dst_parent: int
     dst_name: str
+    # Entry of dst_parent that the rename also removes. Only set on case-insensitive filesystems,
+    # when the replaced file was spelled differently ("Config.json" replaced by "config.json").
+    replaced: str = ""
     path: str = field(default="", compare=False)
     dst_path: str = field(default="", compare=False)
 
