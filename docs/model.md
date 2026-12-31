@@ -1,0 +1,65 @@
+# The crash model
+
+This document defines exactly which disk states halfwrite tests. The implementation and an independent brute-force enumerator in the test suite are both written from it.
+
+## Recording
+
+`run(root)` is executed once, for real, in a temporary directory. Every change it makes below `root` becomes one operation. Operations are numbered from 1 to N. The state left by `setup(root)` is assumed to be fully durable.
+
+| Kind | Operations |
+| --- | --- |
+| data (belong to one file) | `Write`, `Truncate` |
+| metadata (change directory entries) | `Link` (create a file or directory), `Unlink` (remove a file or directory), `Rename` |
+| barriers | `SyncFile`, `SyncDir`, `SyncAll` |
+
+Data that is still in a Python buffer has not reached the operating system, so it is not an operation until it is flushed.
+
+## Model `kill`: the process dies, the system survives
+
+For every crash point k from 0 to N: operations 1 to k took effect, the rest never happened. The operating system still holds everything that was handed to it, so nothing is lost or reordered.
+
+## Model `power`: the machine dies
+
+For every crash point k from 0 to N, a state is any combination of one metadata outcome and one data outcome for each file.
+
+### Metadata outcome
+
+Metadata operations persist **in order**, as they do on journaling filesystems (ext4, XFS, NTFS, APFS). The outcome is a prefix of the metadata operations among 1..k. The prefix must contain:
+
+- every metadata operation that precedes a `SyncAll` that is among 1..k;
+- every metadata operation that changed directory D and precedes a `SyncDir(D)` that is among 1..k, and therefore also everything before it. A rename changes both its source and its destination directory. Either directory's sync makes it durable.
+
+Syncing a file does **not** make its directory entry durable.
+
+### Data outcome
+
+Take a file. Its data operations that precede a `SyncFile` of that file, or a `SyncAll`, among 1..k are durable. The remaining ones among 1..k are pending: p1 ... pn. The content is the durable content followed by one of:
+
+1. **prefix**: p1..pj applied, for j from 0 to n;
+2. **torn**: p1..p(j-1) applied, then only the first c bytes of the write pj, for j from 1 to n;
+3. **size only**: p1..pj reached the disk as metadata but not as data, for j from 1 to n: a write only extends the file with zero bytes to the end of its range if the file was shorter, and a truncate is applied normally;
+4. **hole**: all of p1..pn applied except pj, for j from 1 to n-1.
+
+The cut points c of a write with `length` bytes at `offset` are `length // 2` and the largest c for which `offset + c` is a multiple of 4096, each only if 0 < c < length.
+
+A write beyond the end of the file fills the gap with zero bytes. A truncate to a larger size extends with zero bytes.
+
+Data and metadata are not ordered relative to each other. That is why a rename can survive while the data of the renamed file does not.
+
+### After `run` returned
+
+The states with k = N are also the states of a crash *after* `run` returned. `check_done` runs on them. Python offers no way to sync a directory on Windows, so there the metadata outcome for the `check_done` states contains all metadata operations. The other states still include lost metadata at k = N, without `check_done`.
+
+## Distinct states
+
+Two states are the same if the directory trees reachable from `root` are equal: same paths, same kinds, same contents. Each distinct state is checked once, reported with the fewest lost operations that produce it, then the earliest crash point.
+
+If there are more distinct states than `max_states` and none of those examined fails, the result is *inconclusive*, never a pass.
+
+## What the model does not cover
+
+- **Not every possible reordering.** Several independent holes in one file are not combined, and a write is torn at two points at most. Finding no failure is strong evidence, not a proof.
+- **Hardware that lies.** `fsync` is assumed to work. On macOS `os.fsync` does not flush the drive cache; `fcntl.F_FULLFSYNC` does.
+- Permissions, timestamps and extended attributes.
+- Filesystems without metadata ordering, such as FAT and ext2.
+- A second crash during recovery.
