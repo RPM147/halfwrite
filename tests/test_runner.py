@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import threading
 from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
@@ -439,3 +441,57 @@ def test_real_nested_tree(tmp_path: Path) -> None:
     report = check_crash_safety(save, check, models=("kill",), workdir=tmp_path)
     assert report.states == 4
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("method", ["async", "pool", "thread"])
+@pytest.mark.parametrize("broken", [True, False])
+def test_worker_verdict(tmp_path: Path, method: str, broken: bool) -> None:
+    def save(root: Path) -> None:
+        target = root / "f"
+        path = target if broken else root / "temp"
+        with path.open("wb") as stream:
+            stream.write(b"new")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not broken:
+            path.replace(target)
+
+    def run(root: Path) -> None:
+        (root / "marker").touch()
+        if method == "async":
+            asyncio.run(asyncio.wait_for(asyncio.to_thread(save, root), 3))
+        elif method == "pool":
+            pool = ThreadPoolExecutor(1)
+            try:
+                pool.submit(save, root).result(3)
+            finally:
+                pool.shutdown(wait=False)
+        else:
+            done: Future[None] = Future()
+
+            def worker() -> None:
+                try:
+                    done.set_result(save(root))
+                except BaseException as exc:
+                    done.set_exception(exc)
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            thread.join(3)
+            assert not thread.is_alive()
+            done.result(0)
+
+    def check(root: Path) -> bool:
+        return _read(root) in (b"old", b"new")
+
+    def setup(root: Path) -> None:
+        (root / "f").write_bytes(b"old")
+
+    if broken:
+        with pytest.raises(CrashSafetyError) as caught:
+            check_crash_safety(run, check, setup=setup, workdir=tmp_path)
+        assert "operations of 2 threads, in the observed order" in str(caught.value).splitlines()
+    else:
+        report = check_crash_safety(run, check, setup=setup, workdir=tmp_path)
+        assert report.threads == 2
+        assert str(report).endswith(" (observed order of 2 threads)")

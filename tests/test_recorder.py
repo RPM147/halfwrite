@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import _thread
 import builtins
 import inspect
 import io
@@ -12,6 +13,8 @@ import sys
 import tempfile
 import threading
 import warnings
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from io import open as early_open
 from os import replace as early_replace
@@ -551,16 +554,6 @@ def test_native_names_and_ascii_diagnostics(tmp_path: Path) -> None:
     with pytest.raises(UnsupportedOperationError) as caught:
         record(tmp_path, lambda root: io.FileIO(root / name, "w").close())
     assert str(caught.value).isascii() and "caf" in str(caught.value)
-
-
-def test_thread(tmp_path: Path) -> None:
-    def run(root: Path) -> None:
-        worker = threading.Thread(target=(root / "threaded").write_bytes, args=(b"data",))
-        worker.start()
-        worker.join()
-
-    with pytest.raises(UnsupportedOperationError, match="threaded.*thread"):
-        record(tmp_path, run)
 
 
 def test_process(tmp_path: Path) -> None:
@@ -1465,3 +1458,341 @@ def test_parent_reference_leaves_the_device_namespace(tmp_path: Path, device: st
 
     with pytest.raises(UnsupportedOperationError):
         record(tmp_path, run)
+
+
+def _start(action: Callable[[], object]) -> tuple[threading.Thread, Future[object]]:
+    done: Future[object] = Future()
+
+    def execute() -> None:
+        try:
+            done.set_result(action())
+        except BaseException as exc:
+            done.set_exception(exc)
+
+    thread = threading.Thread(target=execute, daemon=True)
+    thread.start()
+    return thread, done
+
+
+def _worker(action: Callable[[], object]) -> object:
+    thread, done = _start(action)
+    thread.join(3)
+    assert not thread.is_alive()
+    return done.result(0)
+
+
+def test_worker_file_handoff(tmp_path: Path) -> None:
+    release = threading.Event()
+
+    def run(root: Path) -> None:
+        pool = ThreadPoolExecutor(2)
+        try:
+            with (root / "data").open("wb") as stream:
+                ready = threading.Event()
+
+                def first() -> None:
+                    stream.write(b"first")
+                    stream.flush()
+                    ready.set()
+                    assert release.wait(3)
+
+                writer = pool.submit(first)
+                assert ready.wait(3)
+                pool.submit(stream.write, b"second").result(3)
+                pool.submit(stream.flush).result(3)
+                release.set()
+                writer.result(3)
+        finally:
+            release.set()
+            pool.shutdown(wait=False)
+
+    result = record(tmp_path, run)
+    assert result.threads == 3
+    assert result == replace(result, threads=1)
+    assert result.ops == (Link(0, "data", 1, False), Write(1, 0, b"first"), Write(1, 5, b"second"))
+
+
+def test_worker_user_hooks(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def cooperate(name: str) -> None:
+        calls.append(name)
+        _worker(lambda: (tmp_path / name).write_bytes(b"x"))
+
+    class Name:
+        def __fspath__(self) -> str:
+            cooperate("path")
+            return str(tmp_path / "data")
+
+    class Index:
+        def __index__(self) -> int:
+            cooperate("index")
+            return 0
+
+    class Buffer:
+        def __buffer__(self, flags: int) -> memoryview:
+            cooperate("buffer")
+            return memoryview(b"data")
+
+    class Buffers:
+        def __iter__(self) -> Any:
+            cooperate("buffers")
+            yield b"v"
+
+    def opener(name: str, flags: int) -> int:
+        cooperate("opener")
+        return os.open(name, flags)
+
+    def run(root: Path) -> None:
+        with open(Name(), "wb", buffering=0, opener=opener) as stream:
+
+            class Handle:
+                def fileno(self) -> int:
+                    cooperate("fileno")
+                    return stream.fileno()
+
+            os.lseek(stream.fileno(), Index(), os.SEEK_SET)
+            if sys.version_info >= (3, 12):
+                stream.write(Buffer())
+            if hasattr(os, "writev"):
+                vars(os)["writev"](stream.fileno(), Buffers())
+            os.fsync(Handle())
+
+    record(tmp_path, run)
+    expected = ["path", "opener", "index"]
+    if sys.version_info >= (3, 12):
+        expected.append("buffer")
+    if hasattr(os, "writev"):
+        expected.append("buffers")
+    assert calls == [*expected, "fileno"]
+
+
+@pytest.mark.parametrize("kind", ["read", "write", "fifo"])
+def test_worker_blocking_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    if kind == "fifo" and os.name != "posix":
+        pytest.skip("POSIX FIFO")
+    folder = tmp_path / "root"
+    folder.mkdir()
+    fifo = tmp_path / "fifo"
+    close, write, native_open = os.close, os.write, os.open
+    entered = threading.Event()
+    if kind == "fifo":
+        vars(os)["mkfifo"](fifo)
+    reader, writer = os.pipe()
+    name = "open" if kind == "fifo" else kind
+    native = getattr(os, name)
+
+    def observed(*args: Any, **kw: Any) -> Any:
+        if args[0] in (reader, writer, str(fifo)):
+            entered.set()
+        return native(*args, **kw)
+
+    monkeypatch.setattr(os, name, observed)
+
+    def block() -> None:
+        if kind == "read":
+            assert os.read(reader, 1) == b"x"
+        elif kind == "write":
+            os.write(writer, b"x" * (1 << 20))
+        else:
+            os.close(os.open(fifo, os.O_RDONLY))
+
+    def run(root: Path) -> None:
+        thread, done = _start(block)
+        try:
+            assert entered.wait(3)
+            _worker(lambda: (root / "data").write_bytes(b"ok"))
+        finally:
+            if kind == "read":
+                write(writer, b"x")
+            elif kind == "write":
+                close(reader)
+            else:
+                peer = native_open(fifo, os.O_RDWR | vars(os)["O_NONBLOCK"])
+            thread.join(3)
+            if kind == "fifo":
+                os.close(peer)
+        assert not thread.is_alive()
+        try:
+            done.result(0)
+        except OSError:
+            if kind != "write":
+                raise
+
+    try:
+        assert record(folder, run).ops[-1] == Write(1, 0, b"ok")
+    finally:
+        if kind != "write":
+            os.close(reader)
+        os.close(writer)
+
+
+def test_worker_reuse_after_untracked_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    close = os.close
+    target = os.open(os.devnull, os.O_WRONLY)
+    closed, reused = threading.Event(), threading.Event()
+
+    def delayed(fd: int) -> None:
+        close(fd)
+        if fd == target and not closed.is_set():
+            closed.set()
+            assert reused.wait(3)
+
+    monkeypatch.setattr(os, "close", delayed)
+
+    def run(root: Path) -> None:
+        thread, done = _start(lambda: os.close(target))
+        assert closed.wait(3)
+        fd = os.open(root / "reused", os.O_CREAT | os.O_WRONLY | _BINARY)
+        if fd != target:
+            os.dup2(fd, target)
+            os.close(fd)
+        try:
+            reused.set()
+            thread.join(3)
+            done.result(0)
+            os.write(target, b"new")
+        finally:
+            os.close(target)
+
+    assert record(tmp_path, run).ops[-1] == Write(1, 0, b"new")
+
+
+def test_worker_shared_position(tmp_path: Path) -> None:
+    (tmp_path / "data").write_bytes(b"abcdefgh")
+
+    def run(root: Path) -> None:
+        with (root / "data").open("r+b", buffering=0) as raw:
+            fd = raw.fileno()
+            _worker(lambda: os.lseek(fd, 1, os.SEEK_SET))
+            assert _worker(lambda: os.read(fd, 2)) == b"bc"
+            raw.write(b"X")
+            _worker(lambda: raw.seek(2))
+            assert _worker(lambda: raw.readinto(bytearray(3))) == 3
+            os.write(fd, b"Y")
+            assert _worker(raw.readall) == b"gh"
+            os.write(fd, b"Z")
+
+    assert record(tmp_path, run).ops == (Write(1, 3, b"X"), Write(1, 5, b"Y"), Write(1, 8, b"Z"))
+
+
+def test_worker_chdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path.parent)
+
+    def run(root: Path) -> None:
+        _worker(lambda: os.chdir(root))
+        Path("relative").write_bytes(b"data")
+        if hasattr(os, "fchdir"):
+            fd = os.open(root.parent, os.O_RDONLY)
+            try:
+                _worker(lambda: vars(os)["fchdir"](fd))
+            finally:
+                os.close(fd)
+
+    assert record(tmp_path, run).ops[-1] == Write(1, 0, b"data")
+
+
+def test_worker_idle_executors(tmp_path: Path) -> None:
+    old = ThreadPoolExecutor(1, thread_name_prefix="old")
+
+    def run(root: Path) -> None:
+        nonlocal new
+        new = ThreadPoolExecutor(1, thread_name_prefix="new")
+        old.submit((root / "data").write_bytes, b"x").result(3)
+        new.submit(int).result(3)
+
+    new: ThreadPoolExecutor
+    try:
+        old.submit(int).result(3)
+        with pytest.raises(UnsupportedOperationError) as caught:
+            record(tmp_path, run)
+        message = str(caught.value)
+        assert "old_0" in message and "new_0" in message
+        assert "join" in message and "shut down" in message
+    finally:
+        old.shutdown(wait=False)
+        new.shutdown(wait=False)
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_worker_ends_after_return(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: bool) -> None:
+    returned = threading.Event()
+    enumerate_threads = threading.enumerate
+
+    def observe() -> list[threading.Thread]:
+        rec = _recorder._active
+        if rec and rec.returned:
+            returned.set()
+        return enumerate_threads()
+
+    monkeypatch.setattr(threading, "enumerate", observe)
+
+    def finish() -> None:
+        assert returned.wait(3)
+        if late:
+            (tmp_path / "late").write_bytes(b"x")
+
+    def run(root: Path) -> None:
+        nonlocal thread, done
+        (root / "data").write_bytes(b"x")
+        thread, done = _start(finish)
+
+    thread: threading.Thread
+    done: Future[object]
+    if late:
+        with pytest.raises(UnsupportedOperationError, match="late.*run returned"):
+            record(tmp_path, run)
+    else:
+        assert record(tmp_path, run).threads == 1
+    assert not thread.is_alive()
+    done.result(0)
+
+
+def test_worker_exception_skips_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, release = threading.Event(), threading.Event()
+    original = os.write
+    error = RuntimeError("failed")
+    events: list[Op] = []
+    joins: list[float | None] = []
+
+    class Name:
+        def __fspath__(self) -> str:
+            entered.set()
+            assert release.wait(3)
+            return str(tmp_path / "after")
+
+    def run(root: Path) -> None:
+        nonlocal thread, done
+        thread, done = _start(lambda: os.close(os.open(Name(), os.O_CREAT | os.O_WRONLY)))
+        assert entered.wait(3)
+        monkeypatch.setattr(thread, "join", joins.append)
+        raise error
+
+    thread: threading.Thread
+    done: Future[object]
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            record(tmp_path, run, on_op=lambda _, op: events.append(op))
+        assert caught.value is error and not joins and thread.is_alive()
+        assert os.write is original and _recorder._active is None
+    finally:
+        release.set()
+        threading.Thread.join(thread, 3)
+    done.result(0)
+    assert (tmp_path / "after").exists() and not events
+
+
+def test_worker_raw_thread(tmp_path: Path) -> None:
+    done = threading.Event()
+
+    def run(root: Path) -> None:
+        _thread.start_new_thread(done.set, ())
+        assert done.wait(3)
+
+    with pytest.raises(UnsupportedOperationError, match="_thread.start_new_thread"):
+        record(tmp_path, run)
+
+
+def test_worker_subinterpreter(tmp_path: Path) -> None:
+    with pytest.raises(UnsupportedOperationError, match="subinterpreter"):
+        record(tmp_path, lambda _: sys.audit("cpython.PyInterpreterState_New"))

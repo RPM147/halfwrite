@@ -21,9 +21,13 @@ Callback = Callable[[Path], object]
 class Report:
     operations: int
     states: int
+    threads: int = 1
 
     def __str__(self) -> str:
-        return f"crash-safe: {self.states} states of {self.operations} operations checked"
+        message = f"crash-safe: {self.states} states of {self.operations} operations checked"
+        if self.threads > 1:
+            message += f" (observed order of {self.threads} threads)"
+        return message
 
 
 def _materialise(parent: Path, tree: Tree) -> Path:
@@ -93,7 +97,11 @@ def check_crash_safety(
     max_states: int = 2000,
     workdir: Path | None = None,
 ) -> Report:
-    """Record one save, validate the checks, and test every distinct restart tree."""
+    """Test every distinct restart tree for one observed save.
+
+    Join workers or shut down executors inside run. Only the observed order of
+    operations is checked. Other thread interleavings are not explored.
+    """
     __tracebackhide__ = True
     models = tuple(models)
     validate(models, max_states)
@@ -172,4 +180,4 @@ def check_crash_safety(
                 f"enumeration incomplete (max_states={max_states}). "
                 "Use less data per save in the test or increase max_states."
             )
-        return Report(n, len(enumeration.states))
+        return Report(n, len(enumeration.states), recording.threads)

@@ -82,6 +82,7 @@ class Recording:
     files: dict[int, bytes]  # file node -> initial content
     dirs: dict[int, dict[str, int]]  # directory node -> entries (name -> node); always contains ROOT
     ops: tuple[Op, ...]
+    threads: int = field(default=1, compare=False)
 
 
 # A directory tree as seen after a restart: relative '/' path -> content, or None for a directory.

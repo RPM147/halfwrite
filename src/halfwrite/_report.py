@@ -97,6 +97,8 @@ def failure_report(
     event = "power loss" if state.model == "power" else "process kill"
     name = "check_done" if done_check else "check"
     lines = [f"a {event} after step {k} of {n} breaks the {name}", ""]
+    if recording.threads > 1:
+        lines.insert(1, f"operations of {recording.threads} threads, in the observed order")
     relevant = sorted(state.lost)
     show = set(range(k - 4, k + 3)) | {1, 2}
     for i in relevant[:4] + relevant[-4:]:
