@@ -68,7 +68,7 @@ The `crash_safety` fixture and `halfwrite.check_crash_safety` take the same argu
 
 - **Pass**: every state was checked. The returned report says how many.
 - **`CrashSafetyError`**: a state broke the check. The report shows the simplest one, and its files are kept so you can look at them.
-- **`InconclusiveError`**: halfwrite cannot tell, so the test does not pass. This happens when files were changed in a way it cannot follow (`sqlite3`, C extensions, `ctypes`, subprocesses, other threads, links, `mmap`), or when there are too many states. Every recording ends with a comparison of the recorded operations with the real directory, so changes made behind its back are noticed.
+- **`InconclusiveError`**: halfwrite cannot tell, so the test does not pass. This happens when files were changed in a way it cannot follow (`sqlite3`, C extensions, `ctypes`, subprocesses, other threads, links, `mmap`), or when there are too many states. Every recording ends with a comparison of the recorded operations with the real directory, so changes made behind its back are noticed if they leave a trace. A C extension that changes a file and restores it before `run` returns is not.
 
 If you get a `StateLimitError`, save less data in the test. The number of states grows with the number of unsynced writes, not with the size of your real files.
 

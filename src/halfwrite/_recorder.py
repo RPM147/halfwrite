@@ -67,6 +67,9 @@ def _stat(path: Any, dir_fd: int | None = None) -> os.stat_result | None:
 def _windows_device(path: Path) -> bool:
     # GetFullPathName expands bare DOS names such as CON. Keep drive, UNC
     # and extended file paths on the normal filesystem resolution path.
+    if ".." in path.parts:
+        # Windows and ntpath disagree on "..": \\.\pipe\..\C:\file is a file, not a pipe.
+        return False
     name = os.path.abspath(path)
     if not name.startswith("\\\\.\\"):
         return False
@@ -94,8 +97,7 @@ def _stored(path: Path) -> Path:
                 return Path("\\\\" + tail[4:])
             if len(tail) >= 3 and tail[1:3] == ":\\":
                 return Path(tail)
-            if name.startswith("\\\\?\\"):
-                raise ValueError(f"unknown Windows namespace {name}")
+            raise ValueError(f"unknown Windows namespace {name}")
     if sys.platform == "darwin":
         current = Path(resolved.anchor)
         for part in resolved.parts[1:]:
@@ -544,7 +546,7 @@ def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
         if call in ("copy_file_range", "splice"):
             position, key = 1, "dst"
         fd: Any = args[position] if len(args) > position else kw.get(key)
-        if not isinstance(fd, int) and (hasattr(fd, "__index__") or call in ("fsync", "fdatasync")):
+        if not isinstance(fd, int) and (hasattr(type(fd), "__index__") or call in ("fsync", "fdatasync")):
             fd = (
                 fd.fileno()
                 if call in ("fsync", "fdatasync") and hasattr(fd, "fileno")
@@ -645,6 +647,8 @@ class _Raw(io.FileIO):
             return super().truncate(size)
         fd = self.fileno()
         entry = rec.descriptor(fd)
+        if size is not None:
+            size = operator.index(size)
         with _expect("os.truncate"):
             result = super().truncate(size)
         if entry is None:
@@ -685,8 +689,9 @@ def _open(
     # An unresolved path still needs the raw layer: creation or truncation
     # can succeed even if setting up the text wrapper later fails.
     if opener is None and rec.path(file, call=modifying, pending=pending) is None and not pending:
-        with _expect("open"):
-            return _original_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
+        # The audit hook stays armed: it resolves the same path and also notices if the
+        # working directory changed in the meantime.
+        return _original_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
     binary = "b" in mode
     if len(set(mode)) != len(mode) or (binary and "t" in mode):
         raise ValueError(f"invalid mode: {mode!r}")

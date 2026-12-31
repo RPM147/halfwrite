@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import warnings
 from dataclasses import replace
 from io import open as early_open
 from os import replace as early_replace
@@ -1305,3 +1306,67 @@ def test_pathlike_converted_once(tmp_path: Path) -> None:
 
     assert not record(root, run).ops
     assert name.calls == 1 and outside.read_bytes() == b"" and inside.read_bytes() == b"inside"
+
+
+@pytest.mark.parametrize("mode, buffering", [("r+b", 0), ("r+b", -1), ("r+", -1)])
+def test_file_truncate_accepts_index_objects(tmp_path: Path, mode: str, buffering: int) -> None:
+    class Index:
+        def __index__(self) -> int:
+            return 2
+
+    (tmp_path / "data").write_bytes(b"abc")
+
+    def run(root: Path) -> None:
+        with open(root / "data", mode, buffering) as f:
+            f.truncate(Index())  # type: ignore[arg-type]
+
+    (op,) = record(tmp_path, run).ops
+    assert isinstance(op, Truncate) and type(op.size) is int and op.size == 2
+
+
+def test_truncate_accepts_a_path_proxy(tmp_path: Path) -> None:
+    class Proxy:
+        def __fspath__(self) -> str:
+            return str(tmp_path / "data")
+
+        def __getattr__(self, name: str) -> None:
+            return None
+
+    (tmp_path / "data").write_bytes(b"abc")
+    proxy: Any = Proxy()
+    assert len(record(tmp_path, lambda root: os.truncate(proxy, 1)).ops) == 1
+
+
+def test_working_directory_change_while_opening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "data").write_bytes(b"old")
+    monkeypatch.chdir(outside)
+
+    def run(_: Path) -> None:
+        # Binary line buffering warns before the file is opened.
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            warnings.showwarning = lambda *args, **kwargs: os.chdir(root)
+            with open("data", "wb", buffering=1) as f:
+                f.write(b"old")
+
+    with pytest.raises(UnsupportedOperationError):
+        record(root, run)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows device namespace")
+@pytest.mark.parametrize("device", ["pipe", "mailslot"])
+def test_parent_reference_leaves_the_device_namespace(tmp_path: Path, device: str) -> None:
+    (tmp_path / "data").write_bytes(b"old")
+    name = f"\\\\.\\{device}\\..\\{tmp_path}\\data"
+
+    def run(root: Path) -> None:
+        with open(name, "r+b", buffering=0) as f:
+            f.write(b"bad")
+            f.seek(0)
+            f.write(b"old")
+
+    with pytest.raises(UnsupportedOperationError):
+        record(tmp_path, run)
