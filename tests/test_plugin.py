@@ -1,0 +1,61 @@
+from __future__ import annotations
+
+import pytest
+
+pytest_plugins = ["pytester"]
+
+
+def test_fixture_in_pytest(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        """
+        import inspect
+        import pytest
+        from halfwrite import InvalidCheckError, check_crash_safety
+
+        def setup(root):
+            (root / "f").write_bytes(b"old")
+
+        def run(root):
+            (root / "f").write_bytes(b"new")
+
+        def test_fixture(crash_safety, tmp_path):
+            signature = inspect.signature(check_crash_safety)
+            expected = signature.replace(parameters=list(signature.parameters.values())[:-1])
+            assert inspect.signature(crash_safety) == expected
+            report = crash_safety(run, lambda root: root.is_relative_to(tmp_path),
+                                  setup=setup, models=("kill",), max_states=3)
+            assert report.states == 3
+            assert not list(tmp_path.iterdir())
+
+        def test_skip(crash_safety, tmp_path):
+            def check(root):
+                if not (root / "f").read_bytes():
+                    pytest.skip("skip this check")
+            try:
+                crash_safety(run, check, setup=setup)
+            finally:
+                assert not list(tmp_path.iterdir())
+
+        def test_invalid(crash_safety):
+            with pytest.raises(InvalidCheckError, match="baseline"):
+                crash_safety(run, lambda root: pytest.fail("baseline"), setup=setup)
+
+        def test_failure(crash_safety):
+            def check(root):
+                if not (root / "f").read_bytes():
+                    pytest.fail("unexpected empty file")
+            crash_safety(run, check, setup=setup)
+
+        def test_done(crash_safety):
+            def done(root):
+                if (root / "f").read_bytes() != b"new":
+                    pytest.fail("not durable")
+            crash_safety(run, lambda root: True, setup=setup, check_done=done)
+        """
+    )
+    result = pytester.runpytest_subprocess("-q", "--tb=long")
+    result.assert_outcomes(passed=2, skipped=1, failed=2)
+    output = result.stdout.str()
+    assert "unexpected empty file" in output and "not durable" in output
+    assert "process kill after step" in output and "power loss after step" in output
+    assert "_runner.py" not in output and "_plugin.py:" not in output

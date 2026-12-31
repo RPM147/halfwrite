@@ -1,0 +1,333 @@
+"""Enumerate reachable restart trees under the rules in docs/model.md."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+
+from ._ops import (
+    ROOT,
+    Link,
+    Op,
+    Recording,
+    SyncAll,
+    SyncDir,
+    SyncFile,
+    Tree,
+    Truncate,
+    Unlink,
+    Write,
+)
+
+_Data = Write | Truncate
+_Pending = list[tuple[int, _Data]]
+_Dirs = dict[int, dict[str, int]]
+_Undo = tuple[int, str, int | None]
+
+
+@dataclass(frozen=True)
+class CrashState:
+    model: str
+    crash_after: int
+    done: bool
+    tree: Tree
+    lost: Mapping[int, str]
+
+
+@dataclass(frozen=True)
+class Enumeration:
+    states: list[CrashState]
+    complete: bool
+
+
+def _apply(data: bytes, op: _Data) -> bytes:
+    if isinstance(op, Truncate):
+        return data[: op.size].ljust(op.size, b"\0")
+    end = op.offset + len(op.data)
+    return data[: op.offset].ljust(op.offset, b"\0") + op.data + data[end:]
+
+
+def _paths(dirs: _Dirs) -> dict[str, int]:
+    result: dict[str, int] = {}
+    stack = [("", ROOT)]
+    while stack:
+        prefix, parent = stack.pop()
+        for name, node in dirs[parent].items():
+            path = prefix + name
+            result[path] = node
+            if node in dirs:
+                stack.append((path + "/", node))
+    return result
+
+
+class _Disk:
+    def __init__(self, recording: Recording) -> None:
+        self.dirs = {node: entries.copy() for node, entries in recording.dirs.items()}
+        self.files = recording.files.copy()
+        self.durable = recording.files.copy()
+        self.pending: dict[int, _Pending] = {}
+        self.metadata: list[tuple[int, list[_Undo]]] = []
+        self.last_change: dict[int, int] = {}
+        self.floor = 0
+
+    def step(self, i: int, op: Op) -> None:
+        if isinstance(op, Write | Truncate):
+            self.files[op.node] = _apply(self.files[op.node], op)
+            self.pending.setdefault(op.node, []).append((i, op))
+        elif isinstance(op, SyncFile):
+            self.durable[op.node] = self.files[op.node]
+            self.pending.pop(op.node, None)
+        elif isinstance(op, SyncAll):
+            self.durable.update(self.files)
+            self.pending.clear()
+            self.floor = len(self.metadata)
+        elif isinstance(op, SyncDir):
+            self.floor = max(self.floor, self.last_change.get(op.node, 0))
+        else:
+            undo: list[_Undo] = []
+            if isinstance(op, Link):
+                if op.is_dir:
+                    self.dirs[op.node] = {}
+                else:
+                    self.files[op.node] = self.durable[op.node] = b""
+                undo.append((op.parent, op.name, None))
+                self.dirs[op.parent][op.name] = op.node
+            elif isinstance(op, Unlink):
+                undo.append((op.parent, op.name, self.dirs[op.parent].pop(op.name)))
+            else:
+                src = self.dirs[op.src_parent].pop(op.src_name)
+                dest = self.dirs[op.dst_parent]
+                undo.append((op.src_parent, op.src_name, src))
+                undo.append((op.dst_parent, op.dst_name, dest.get(op.dst_name)))
+                dest[op.dst_name] = src
+            self.metadata.append((i, undo))
+            for parent, _, _ in undo:
+                self.last_change[parent] = len(self.metadata)
+
+    def tree(self) -> Tree:
+        return {path: self.files.get(node) for path, node in _paths(self.dirs).items()}
+
+    def layouts(self) -> Iterator[tuple[dict[str, int], dict[int, str]]]:
+        lost: dict[int, str] = {}
+        yield _paths(self.dirs), lost
+        if self.floor == len(self.metadata):
+            return
+        # Undo entries only. An unlinked or replaced node can still have pending data.
+        dirs = {node: entries.copy() for node, entries in self.dirs.items()}
+        for j in range(len(self.metadata) - 1, self.floor - 1, -1):
+            i, undo = self.metadata[j]
+            for parent, name, old in reversed(undo):
+                if old is None:
+                    del dirs[parent][name]
+                else:
+                    dirs[parent][name] = old
+            lost[i] = "lost"
+            yield _paths(dirs), lost
+
+
+def apply_ops(recording: Recording, k: int) -> Tree:
+    if not 0 <= k <= len(recording.ops):
+        raise ValueError("invalid operation count")
+    disk = _Disk(recording)
+    for i, op in enumerate(recording.ops[:k], 1):
+        disk.step(i, op)
+    return disk.tree()
+
+
+@dataclass(frozen=True)
+class _Variant:
+    # Describe losses compactly until the combination is actually visited.
+    data: bytes
+    count: int
+    index: int
+    reason: str = "lost"
+
+    def losses(self, pending: _Pending) -> Iterator[tuple[int, str]]:
+        if self.reason == "hole":
+            yield pending[self.index][0], "lost"
+            return
+        if self.reason == "size only":
+            for i, op in pending[: self.index]:
+                if isinstance(op, Write):
+                    yield i, self.reason
+        for pos in range(self.index, len(pending)):
+            torn = pos == self.index and self.reason.startswith("torn")
+            yield pending[pos][0], self.reason if torn else "lost"
+
+
+def _variants(base: bytes, pending: _Pending, limit: int) -> list[_Variant]:
+    n = len(pending)
+    best: dict[bytes, _Variant] = {}
+
+    def add(v: _Variant) -> None:
+        if v.data not in best or v.count < best[v.data].count:
+            best[v.data] = v
+
+    data = size = base
+    writes = 0
+    add(_Variant(base, n, 0))
+    for j, (_, op) in enumerate(pending):
+        if isinstance(op, Write):
+            length = len(op.data)
+            boundary = (op.offset + length - 1) // 4096 * 4096 - op.offset
+            for cut in (length // 2, boundary):
+                if 0 < cut < length:
+                    torn = _apply(data, Write(op.node, op.offset, op.data[:cut]))
+                    add(_Variant(torn, n - j, j, f"torn at {cut} of {length} bytes"))
+            size = size.ljust(op.offset + length, b"\0")
+            writes += 1
+        else:
+            size = _apply(size, op)
+        add(_Variant(size, writes + n - j - 1, j + 1, "size only"))
+        data = _apply(data, op)
+        add(_Variant(data, n - j - 1, j + 1))
+        if len(best) > limit:
+            break
+
+    # Equal hole outcomes stay equal through every subsequent operation.
+    holes: dict[bytes, int] = {}
+    data = base
+    for j, (_, op) in enumerate(pending):
+        after = _apply(data, op)
+        if len(best) <= limit:
+            holes = {_apply(content, op): index for content, index in holes.items()}
+            holes.pop(after, None)
+            if j + 1 < n and data != after:
+                holes[data] = j
+        data = after
+    for hole, index in holes.items():
+        add(_Variant(hole, 1, index, "hole"))
+    add(_Variant(data, 0, n))
+    return sorted(best.values(), key=lambda v: v.count)
+
+
+def _combinations(
+    options: dict[int, list[_Variant]], minimum: int, single: bool
+) -> Iterator[dict[int, _Variant]]:
+    """Walk only changed files, in increasing loss count, without expanding the product."""
+    if single or len(options) <= 1:
+        for node, variants in options.items():
+            for variant in variants:
+                if single and variant.count > 1:
+                    break
+                if variant.count >= minimum:
+                    yield {node: variant}
+        return
+
+    nodes = list(options)
+    maximum = sum(vs[-1].count for vs in options.values())
+
+    def choices(start: int, remaining: int) -> Iterator[tuple[int, _Variant]]:
+        for j in range(start, len(nodes)):
+            for v in options[nodes[j]]:
+                if v.count > remaining:
+                    break
+                yield j, v
+
+    selected: dict[int, _Variant] = {}
+    for count in range(minimum, maximum + 1):
+        stack = [(choices(0, count), count, -1)]
+        while stack:
+            candidates, remaining, parent = stack[-1]
+            for j, variant in candidates:
+                selected[nodes[j]] = variant
+                if variant.count == remaining:
+                    yield selected
+                    del selected[nodes[j]]
+                else:
+                    left = remaining - variant.count
+                    stack.append((choices(j + 1, left), left, j))
+                    break
+            else:
+                stack.pop()
+                if parent >= 0:
+                    del selected[nodes[parent]]
+
+
+def _power(disk: _Disk, k: int, done: bool, durable: bool, limit: int, single: bool) -> Iterator[CrashState]:
+    for paths, metadata in disk.layouts():
+        eligible = done and (not durable or not metadata)
+        tree = {path: disk.files.get(node) for path, node in paths.items()}
+        if single and metadata:
+            yield CrashState("power", k, eligible, tree, metadata.copy())
+            return
+        if len(metadata) > 1:
+            yield CrashState("power", k, eligible, tree, metadata.copy())
+
+        options: dict[int, list[_Variant]] = {}
+        remaining = limit
+        for node in dict.fromkeys(paths.values()):
+            if node in disk.pending:
+                variants = _variants(disk.durable[node], disk.pending[node], remaining)
+                if len(variants) > 1:
+                    options[node] = variants[1:]
+                    remaining -= len(variants) - 1
+                    # Single-file changes alone now exceed the state limit.
+                    if remaining <= 0:
+                        break
+        minimum = 1 if single or metadata else 2
+        for changes in _combinations(options, minimum, single):
+            lost = metadata.copy()
+            for node, variant in changes.items():
+                lost.update(variant.losses(disk.pending[node]))
+            outcome = {
+                path: changes[node].data if node in changes else tree[path] for path, node in paths.items()
+            }
+            yield CrashState("power", k, eligible, outcome, lost)
+
+
+def _rank(state: CrashState) -> tuple[int, int, str]:
+    return len(state.lost), state.crash_after, state.model
+
+
+def validate(models: Sequence[str], max_states: int) -> None:
+    if not models or any(m not in ("kill", "power") for m in models):
+        raise ValueError("models must contain 'kill', 'power', or both")
+    if max_states < 1:
+        raise ValueError("max_states must be positive")
+
+
+def enumerate_states(
+    recording: Recording,
+    *,
+    models: Sequence[str],
+    max_states: int,
+    metadata_durable_at_end: bool,
+    track_done: bool,
+) -> Enumeration:
+    validate(models, max_states)
+
+    def candidates() -> Iterator[CrashState]:
+        # Both models allow the lossless trace. Reserve space for it first.
+        model = "kill" if "kill" in models else "power"
+        n = len(recording.ops)
+        disk = _Disk(recording)
+        yield CrashState(model, 0, track_done and n == 0, disk.tree(), {})
+        for k, op in enumerate(recording.ops, 1):
+            disk.step(k, op)
+            yield CrashState(model, k, track_done and k == n, disk.tree(), {})
+        if "power" not in models:
+            return
+        # A large product early in the trace should not crowd out a later single loss.
+        for single in (True, False):
+            disk = _Disk(recording)
+            for k, op in enumerate(recording.ops, 1):
+                disk.step(k, op)
+                # Repeating an identical write/truncate cannot add outcomes here.
+                # Still retain it in pending: losing a later suffix must count it.
+                if k < n and k > 1 and isinstance(op, Write | Truncate) and op == recording.ops[k - 2]:
+                    continue
+                yield from _power(disk, k, track_done and k == n, metadata_durable_at_end, max_states, single)
+
+    found: dict[frozenset[tuple[str, bytes | None]], CrashState] = {}
+    complete = True
+    for count, state in enumerate(candidates(), 1):
+        key = frozenset(state.tree.items())
+        previous = found.get(key)
+        if count > 50 * max_states or (previous is None and len(found) >= max_states):
+            complete = False
+            break
+        # A shared representative must itself qualify for check_done.
+        if previous is None or (not state.done, _rank(state)) < (not previous.done, _rank(previous)):
+            found[key] = state
+    return Enumeration(sorted(found.values(), key=_rank), complete)
