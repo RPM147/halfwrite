@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import warnings
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -20,7 +21,7 @@ from io import open as early_open
 from os import replace as early_replace
 from os import write as early_write
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1863,9 +1864,7 @@ def test_race_double_raw_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     def run(root: Path) -> None:
         raw = (root / "first").open("wb", buffering=0)
         fd = raw.fileno()
-        rec = _recorder._active
-        assert rec is not None
-        lock = rec.lock
+        lock = _recorder._state_lock
 
         class Gate:
             def __enter__(self) -> None:
@@ -1876,7 +1875,7 @@ def test_race_double_raw_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
             def __exit__(self, *args: object) -> None:
                 lock.release()
 
-        monkeypatch.setattr(rec, "lock", Gate())
+        monkeypatch.setattr(_recorder, "_state_lock", Gate())
         # Stop the competing close exactly at its first lock acquisition.
         with lock:
             thread, done = _start(raw.close)
@@ -2005,47 +2004,189 @@ def test_race_release_failed_reads(tmp_path: Path, call: str) -> None:
     record(tmp_path, run)
 
 
-@pytest.mark.parametrize("call", ["os.open", "open", "os.write", "os.close", "fsync", "fullfsync", "chdir"])
-def test_handoff_conversion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str) -> None:
+def _after_failed_run(
+    root: Path,
+    action: Callable[[], object],
+    entered: threading.Event,
+    resume: threading.Event,
+    monkeypatch: pytest.MonkeyPatch,
+    exercise: Callable[[], None] | None = None,
+) -> None:
+    # Release only when the next record polls, never on a timer.
+    def first(_: Path) -> None:
+        nonlocal worker, done
+        worker, done = _start(action)
+        assert entered.wait(3)
+        raise ValueError("stop")
+
+    def release(_: float = 0) -> None:
+        if threading.current_thread() is worker:
+            return
+        resume.set()
+        worker.join(3)
+        done.result(0)
+
+    def second(path: Path) -> None:
+        early = not done.done()
+        if exercise is not None:
+            exercise()
+        else:
+            (path / "saved").write_bytes(b"ok")
+        assert not early, "started a new recording during an intercepted call"
+
+    worker: threading.Thread
+    done: Future[object]
+    with pytest.raises(ValueError, match="stop"):
+        record(root, first)
+    monkeypatch.setattr(_recorder, "time", SimpleNamespace(monotonic=time.monotonic, sleep=release))
+    try:
+        assert record(root, second).ops[-1] == Write(1, 0, b"ok")
+    finally:
+        release()
+
+
+@pytest.mark.parametrize("case", ["reuse", "stat", "move", "sendfile", "dup2", "audit", "pending"])
+def test_startup_prior_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
     entered, resume = threading.Event(), threading.Event()
+    native_write, native_seek, native_dup2 = os.write, os.lseek, os.dup2
+    original_issue = _recorder._Recorder.issue
+    stat_fd, native_read = os.fstat, os.read
+    performed, closed = threading.Event(), threading.Event()
+    reused = threading.Event()
+
+    def pause() -> None:
+        entered.set()
+        assert resume.wait(3)
+
+    def issue(rec: _recorder._Recorder, message: str) -> None:
+        pause()
+        original_issue(rec, message)
+
+    def fail(fd: int) -> os.stat_result:
+        if fd == number and not entered.is_set():
+            raise OSError("no identity")
+        return stat_fd(fd)
+
+    def delayed(*args: Any) -> int:
+        if case == "pending":
+            count = native_write(*args)
+            pause()
+            return count
+        pause()
+        if case == "move":
+            result = native_seek(*args)
+        elif case == "dup2":
+            result = native_dup2(*args)
+        elif case == "sendfile":
+            # Consume from the secondary descriptor without requiring a socket.
+            result = len(native_read(args[1], 1))
+        else:
+            result = native_write(*args)
+        performed.set()
+        if reused.is_set():
+            assert closed.wait(3)
+        return result
+
+    def reuse() -> None:
+        # On the old recorder the previous worker reaches the new file,
+        # then loses its number before the wrapper returns.
+        with (root / "saved").open("w+b", buffering=0) as target:
+            os.dup2(target.fileno(), number)
+            reused.set()
+            try:
+                resume.set()
+                assert performed.wait(3)
+            finally:
+                os.close(number)
+                native_dup2(outside.fileno(), number)
+                closed.set()
+            target.seek(0)
+            target.truncate()
+            target.write(b"ok")
+
+    def worker() -> None:
+        if case == "audit":
+            sys.audit("os.system", "unused")
+        elif case == "move":
+            _recorder._intercept("lseek", delayed)(number, 0, os.SEEK_SET)
+        elif case == "sendfile":
+            _recorder._intercept("sendfile", delayed)(outside.fileno(), number, None, 1)
+        elif case == "dup2":
+            _recorder._intercept("dup2", delayed)(outside.fileno(), number)
+        else:
+            _recorder._intercept("write", delayed)(number, b"bad")
+
+    with (tmp_path / "other").open("w+b") as held, open(os.devnull, "wb") as outside:
+        number = held.fileno()
+        if case == "stat":
+            monkeypatch.setattr(os, "fstat", fail)
+        if case == "audit":
+            monkeypatch.setattr(_recorder._Recorder, "issue", issue)
+        exercise = None if case in ("audit", "pending") else reuse
+        _after_failed_run(root, worker, entered, resume, monkeypatch, exercise)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "os.open",
+        "open",
+        "os.write",
+        "os.close",
+        "fsync",
+        "fullfsync",
+        "chdir",
+        "raw.write",
+        "raw.close",
+        "opener",
+    ],
+)
+def test_startup_conversion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str) -> None:
+    entered, resume = threading.Event(), threading.Event()
+    root = tmp_path / "root"
+    root.mkdir()
     path = tmp_path / "data"
-    path.write_bytes(b"old")
+    path.touch()
+    monkeypatch.chdir(tmp_path)
+    payload = _recorder._payload
 
-    if call == "chdir":
-        monkeypatch.chdir(tmp_path.parent)
-        chdir = os.chdir
-
-        def checked(name: str) -> None:
-            rec = _recorder._active
-            assert rec is not None and rec.lock._is_owned()
-            chdir(name)
-
-        monkeypatch.setattr(os, "chdir", checked)
-
-    def wait() -> None:
+    def pause() -> None:
         assert not entered.is_set()
         entered.set()
         assert resume.wait(3)
 
     class Name:
         def __fspath__(self) -> str:
-            wait()
+            pause()
             return str(tmp_path if call == "chdir" else path)
 
     class Number:
         def __index__(self) -> int:
-            wait()
-            return fd
+            pause()
+            return raw.fileno()
 
         def fileno(self) -> int:
             return self.__index__()
 
+    def opener(name: str, flags: int) -> int:
+        pause()
+        return os.dup(raw.fileno())
+
+    def convert(data: Any) -> bytes:
+        if data == b"bad":
+            pause()
+        return payload(data)
+
     def worker() -> None:
         number: Any = Number()
         if call == "os.open":
-            os.close(os.open(Name(), os.O_WRONLY | os.O_TRUNC))
+            os.close(os.open(Name(), os.O_WRONLY))
         elif call == "open":
             open(Name(), "wb").close()
+        elif call == "opener":
+            open(path, "r+b", opener=opener).close()
         elif call == "chdir":
             os.chdir(Name())
         elif call == "os.write":
@@ -2054,179 +2195,180 @@ def test_handoff_conversion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cal
             os.close(number)
         elif call == "fsync":
             os.fsync(number)
-        else:
+        elif call == "fullfsync":
             _recorder._watch_fullfsync(lambda fd, cmd: 0, 51)(number, 51)
+        elif call == "raw.write":
+            raw.write(b"bad")
+        else:
+            raw.close()
 
-    def first(root: Path) -> None:
-        nonlocal thread, done
-        thread, done = _start(worker)
-        assert entered.wait(3)
-        raise ValueError("stop")
-
-    def second(root: Path) -> None:
-        nonlocal fd
-        fd = os.open(path, os.O_RDWR | _BINARY)
-        try:
-            resume.set()
-            thread.join(3)
-            done.result(0)
-            if call == "os.close":
-                rec = _recorder._active
-                assert rec is not None and fd not in rec.fds
-            elif call == "chdir":
-                assert Path.cwd() == root.resolve()
-            else:
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, b"old")
-        finally:
-            if call != "os.close":
-                os.close(fd)
-
-    thread: threading.Thread
-    done: Future[object]
-    fd: int
-    with pytest.raises(ValueError, match="stop"):
-        record(tmp_path, first)
-    result = record(tmp_path, second)
-    if call in ("os.close", "chdir"):
-        assert not result.ops
-    else:
-        initial = {
-            "os.open": Truncate(1, 0),
-            "open": Truncate(1, 0),
-            "os.write": Write(1, 0, b"bad"),
-        }
-        assert result.ops == (initial.get(call, SyncFile(1)), Write(1, 0, b"old"))
-        assert result.threads == 2
+    fd = os.open(path, os.O_RDWR | _BINARY)
+    with _recorder._Raw(fd, "r+b", closefd=call != "os.close") as raw:
+        if call == "raw.write":
+            monkeypatch.setattr(_recorder, "_payload", convert)
+        if call == "raw.close":
+            monkeypatch.setattr(raw, "flush", pause)
+        _after_failed_run(root, worker, entered, resume, monkeypatch)
 
 
-@pytest.mark.parametrize("call", ["write", "close"])
-def test_handoff_raw_lock_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str) -> None:
-    waiting, resume = threading.Event(), threading.Event()
-    main = threading.current_thread()
-    path = tmp_path / "data"
-    path.write_bytes(b"old")
+@pytest.mark.parametrize("kind", ["pipe", "opener", "path", pytest.param("fifo", marks=_posix)])
+def test_startup_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    fifo = tmp_path / "fifo"
+    if kind == "fifo":
+        vars(os)["mkfifo"](fifo)
+    start, entered, release = threading.Event(), threading.Event(), threading.Event()
+    reader, writer = os.pipe()
+    read, write, native_open = os.read, os.write, os.open
 
-    def first(root: Path) -> None:
-        nonlocal raw, thread, done
-        raw = path.open("r+b", buffering=0)
-        rec = _recorder._active
-        assert rec is not None
-        lock = rec.lock
+    def observed(*args: Any, **kw: Any) -> int:
+        if args[0] == str(fifo):
+            entered.set()
+        return native_open(*args, **kw)
 
-        class Gate:
-            def __enter__(self) -> None:
-                if threading.current_thread() is not main:
-                    waiting.set()
-                    assert resume.wait(3)
-                assert lock.acquire(timeout=3)
-
-            def __exit__(self, *args: object) -> None:
-                lock.release()
-
-        monkeypatch.setattr(rec, "lock", Gate())
-        thread, done = _start(raw.close if call == "close" else lambda: raw.write(b"bad"))
-        assert waiting.wait(3)
-        raise ValueError("stop")
-
-    def second(root: Path) -> None:
-        # The same raw object now owns a descriptor tracked by this run.
-        fd = raw.fileno()
-        with path.open("r+b", buffering=0) as other:
-            os.dup2(other.fileno(), fd)
-            resume.set()
-            thread.join(3)
-            done.result(0)
-            if call == "close":
-                rec = _recorder._active
-                assert raw.closed and rec is not None and fd not in rec.fds
-            else:
-                other.seek(0)
-                other.write(b"old")
-
-    raw: Any
-    thread: threading.Thread
-    done: Future[object]
-    with pytest.raises(ValueError, match="stop"):
-        record(tmp_path, first)
-    with raw:
-        result = record(tmp_path, second)
-    if call == "write":
-        assert result.ops == (Write(1, 0, b"bad"), Write(1, 0, b"old"))
-
-
-@pytest.mark.parametrize("case", ["write", "pending", "opener", "replaced"])
-def test_handoff_unlocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
-    entered, resume = threading.Event(), threading.Event()
-    old, new = tmp_path / "old", tmp_path / "new"
-    old.mkdir()
-    new.mkdir()
-    path = new / "data"
-    path.write_bytes(b"old")
-    write = os.write
-
-    written, finish = threading.Event(), threading.Event()
-
-    def delayed(fd: int, data: bytes) -> int:
-        entered.set()
-        assert resume.wait(3)
-        count = write(fd, data)
-        if case == "pending":
-            written.set()
-            assert finish.wait(3)
-        elif case != "replaced":
-            os.dup2(outside.fileno(), fd)
-        return count
+    def blocked(fd: int, size: int) -> bytes:
+        if fd == reader:
+            entered.set()
+        return read(fd, size)
 
     def opener(name: str, flags: int) -> int:
         entered.set()
-        assert resume.wait(3)
-        return dup(held.fileno())
+        assert release.wait(5)
+        return native_open(os.devnull, flags)
+
+    class Name:
+        def __fspath__(self) -> str:
+            entered.set()
+            assert release.wait(5)
+            return os.devnull
 
     def worker() -> None:
-        if case == "opener":
-            open(old / "nominal", "r+b", opener=opener).close()
+        assert start.wait(3)
+        if kind == "pipe":
+            assert os.read(reader, 1) == b"x"
+        elif kind == "fifo":
+            os.close(os.open(fifo, os.O_RDONLY))
+        elif kind == "opener":
+            open(os.devnull, "rb", opener=opener).close()
         else:
-            wrapped = _recorder._intercept("write", delayed)
-            wrapped(held.fileno(), b"bad")
+            os.close(os.open(Name(), os.O_RDONLY))
 
-    def first(root: Path) -> None:
-        nonlocal thread, done
-        thread, done = _start(worker)
+    def first(_: Path) -> None:
+        start.set()
         assert entered.wait(3)
-        raise ValueError("stop")
 
-    def join(timeout: float) -> None:
-        finish.set()
-        threading.Thread.join(thread, timeout)
+    monkeypatch.setattr(os, "open", observed)
+    monkeypatch.setattr(os, "read", blocked)
+    thread, done = _start(worker)
+    thread.name = f"blocked-{kind}"
+    calls: list[Path] = []
+    peer = None
+    try:
+        # Already alive, no writes below root: only the next run must wait.
+        assert not record(root, first).ops
+        began = time.monotonic()
+        with pytest.raises(UnsupportedOperationError, match=thread.name) as error:
+            record(root, calls.append)
+        assert time.monotonic() - began < 2
+        assert "join" in str(error.value)
+        assert ("read" if kind == "pipe" else "open") in str(error.value)
+        assert not calls and os.open is observed and os.read is blocked
+    finally:
+        release.set()
+        if kind == "pipe":
+            write(writer, b"x")
+        if kind == "fifo":
+            peer = native_open(fifo, os.O_RDWR | vars(os)["O_NONBLOCK"])
+        thread.join(3)
+        if peer is not None:
+            os.close(peer)
+        os.close(writer)
+        os.close(reader)
+    done.result(0)
+    record(root, calls.append)
+    assert calls == [root]
 
-    def second(root: Path) -> None:
-        if case == "replaced":
-            with path.open("r+b") as tracked:
-                os.dup2(tracked.fileno(), held.fileno())
-        resume.set()
-        if case == "pending":
-            assert written.wait(3)
+
+@pytest.mark.parametrize("kind", ["wrapper", "raw", "loop"])
+def test_startup_stale_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    entered, resume, stop = threading.Event(), threading.Event(), threading.Event()
+    captured: list[Any] = []
+
+    def capture(root: Path) -> None:
+        captured.extend((os.lseek, (root / "data").open("w+b", buffering=0)))
+
+    record(tmp_path, capture)
+    root = tmp_path / "next"
+    root.mkdir()
+    seek, raw = captured
+
+    class Index:
+        def __index__(self) -> int:
+            entered.set()
+            assert resume.wait(3)
+            return 0
+
+    def worker() -> None:
+        if kind == "raw":
+            raw.seek(Index())
         else:
-            join(3)
-            done.result(0)
-        path.write_bytes(b"old")
+            seek(raw.fileno(), Index(), os.SEEK_SET)
+        if kind == "loop":
+            deadline = time.monotonic() + 4
+            while not stop.is_set() and time.monotonic() < deadline:
+                seek(raw.fileno(), 0, os.SEEK_SET)
 
-    thread: threading.Thread
-    done: Future[object]
-    dup = os.dup
-    source = old / "other" if case == "replaced" else path
-    source.touch()
-    with source.open("r+b") as held, open(os.devnull, "wb") as outside:
-        with pytest.raises(ValueError, match="stop"):
-            record(old, first)
-        monkeypatch.setattr(thread, "join", join)
+    def poll(seconds: float) -> None:
+        resume.set()
+        time.sleep(seconds)
+
+    with raw:
+        thread, done = _start(worker)
         try:
-            with pytest.raises(UnsupportedOperationError, match="(open|write).*data"):
-                record(new, second)
+            assert entered.wait(3)
+            monkeypatch.setattr(_recorder, "time", SimpleNamespace(monotonic=time.monotonic, sleep=poll))
+            record(root, lambda _: stop.set())
+            assert resume.is_set()
         finally:
-            join(3)
-            done.result(0)
+            stop.set()
+            resume.set()
+            thread.join(3)
+        done.result(0)
+
+
+def test_startup_own_nested_calls(tmp_path: Path) -> None:
+    captured: list[Any] = []
+    record(tmp_path, lambda _: captured.append(os.open))
+
+    class Name:
+        def __fspath__(self) -> str:
+            assert len(_recorder._inflight) == 1
+            result = record(tmp_path, lambda root: (root / "saved").write_bytes(b"ok"))
+            assert result.ops[-1] == Write(1, 0, b"ok")
+            return os.devnull
+
+    os.close(captured[0](Name(), os.O_RDONLY))
+    assert not _recorder._inflight
+
+
+def test_startup_cleanup(tmp_path: Path) -> None:
+    def interrupt(name: str, flags: int) -> int:
+        active = _recorder._inflight.copy()
+        with pytest.raises(OSError):
+            os.close(-1)
+        assert _recorder._inflight == active and active
+        raise KeyboardInterrupt
+
+    def run(root: Path) -> None:
+        with pytest.raises(TypeError):
+            os.write(object(), b"x")
+        with pytest.raises(KeyboardInterrupt):
+            open(root / "file", "wb", opener=interrupt)
+        assert not _recorder._inflight
+
+    record(tmp_path, run)
+    assert not _recorder._inflight
 
 
 def test_race_wrapping_untracked_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

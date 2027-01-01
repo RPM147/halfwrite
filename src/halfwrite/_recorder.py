@@ -49,13 +49,49 @@ _OS = (
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC
 _SYNC = getattr(os, "O_SYNC", 0) | getattr(os, "O_DSYNC", 0)
 _active: _Recorder | None = None
-# Unlocked calls may outlive their run. Key by the live pending list, not
-# the reusable fd. A later run needs to know whom to wait for even before
-# the call returns.
-_unlocked: dict[int, tuple[threading.Thread, int, os.stat_result]] = {}
-_lock = threading.Lock()
+_record_guard = threading.Lock()
+_state_lock = threading.RLock()
+_inflight: set[_Call] = set()
+_waiting: threading.Thread | None = None
 _local = threading.local()
 _installed = False
+
+
+@dataclass(eq=False, slots=True)
+class _Call:
+    name: str
+    thread: threading.Thread
+    unlocked: tuple[int, os.stat_result] | None = None
+
+
+def _forked() -> None:
+    # Only the forking thread lives on. The others can neither finish their
+    # calls nor release the lock.
+    global _state_lock
+    _state_lock = threading.RLock()
+    _inflight.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forked)
+
+
+@contextmanager
+def _calling(name: str) -> Iterator[_Call]:
+    # Even saved wrappers used between recordings must cover argument
+    # conversion. Nested calls have independent lifetimes.
+    entry = _Call(name, threading.current_thread())
+    try:
+        with _state_lock:
+            _inflight.add(entry)
+        yield entry
+    finally:
+        with _state_lock:
+            _inflight.discard(entry)
+        # Threads in tight loops can otherwise overlap so that every poll
+        # sees one of them busy.
+        if _waiting not in (None, entry.thread):
+            time.sleep(0.002)
 
 
 @dataclass(frozen=True)
@@ -133,7 +169,6 @@ def _stored(path: Path) -> Path:
 class _Recorder:
     def __init__(self, root: Path, on_op: Callable[[int, Op], None] | None):
         self.root = root
-        self.lock = threading.RLock()
         self.returned = False
         self.thread = threading.current_thread()
         self.threads: set[threading.Thread] = set()
@@ -158,7 +193,7 @@ class _Recorder:
             self.on_op(len(self.ops), op)
 
     def issue(self, message: str) -> None:
-        with self.lock:
+        with _state_lock:
             if _active is self:
                 self.issues.append(message)
 
@@ -243,22 +278,13 @@ class _Recorder:
                 issues.append(f"{call}{base}: cannot resolve {value!r}: {exc}")
             return None
 
-    def untracked(
-        self, call: str, fd: int, pending: list[str], info: os.stat_result | None = None
-    ) -> os.stat_result | None:
-        # A saved identity belongs to a call started under an earlier
-        # recorder. A replacement at this number could also have been used.
-        if info is not None and fd in self.fds:
-            replacement = self.paths[self.fds[fd].node]
-            pending.append(f"{call}: descriptor reused across recordings: {replacement}")
-            return info
+    def untracked(self, call: str, fd: int, pending: list[str]) -> os.stat_result | None:
         try:
-            if info is None:
-                info = os.fstat(fd)
+            info = os.fstat(fd)
             path = self._file_path(info)
         except (OSError, ValueError, OverflowError, TypeError) as exc:
             pending.append(f"{call}: cannot resolve {fd!r}: {exc}")
-            return info
+            return None
         if path is not None:
             # A pre-existing worker can still be between the syscall and
             # reporting its result when run returns.
@@ -383,29 +409,30 @@ class _Recorder:
 
     def wait_for_workers(self, before: set[threading.Thread]) -> None:
         global _active
-        with self.lock:
+        with _state_lock:
             self.returned = True
-            for worker, fd, info in _unlocked.copy().values():
+            for entry in _inflight.copy():
+                if entry.unlocked is None:
+                    continue
+                fd, info = entry.unlocked
                 try:
-                    if fd in self.fds or self._file_path(info) is not None:
-                        self.writable_users.add(worker)
+                    if fd not in self.fds and self._file_path(info) is None:
+                        continue
                 except OSError:
-                    self.writable_users.add(worker)
+                    pass
+                self.writable_users.add(entry.thread)
         deadline = time.monotonic() + 1
         # A worker may start another worker while winding down. Never join
         # under the recorder lock, even if the worker looks idle.
         seen = {self.thread}
         while True:
             started = set(threading.enumerate()) - before
-            with self.lock:
+            with _state_lock:
                 workers = (started | self.threads | self.writable_users) - seen
-                # Keep the final check and detachment atomic with first use
-                # of a writable descriptor by a pre-existing worker.
-                if not workers:
-                    _active = None
-                    return
-                if time.monotonic() >= deadline:
-                    self.issues.append("workers still starting after run returned; join them inside run")
+                # Check for new users and detach atomically.
+                if not workers or time.monotonic() >= deadline:
+                    if workers:
+                        self.issues.append("workers still starting after run returned; join them inside run")
                     _active = None
                     return
             seen.update(workers)
@@ -437,13 +464,11 @@ class _Recorder:
 
 @contextmanager
 def _current() -> Iterator[_Recorder | None]:
-    # Argument conversion and even waiting for the lock can outlive a run.
-    while (rec := _active) is not None:
-        with rec.lock:
-            if _active is rec:
-                yield rec
-                return
-    yield None
+    with _state_lock:
+        if _active is not None:
+            yield _active
+            return
+    yield None  # The original call may block.
 
 
 @contextmanager
@@ -485,13 +510,36 @@ def _sqlite_path(database: Any) -> str | None:
     return path
 
 
+_PROCESS_EVENTS = set(
+    (
+        "multiprocessing.forkserver _winapi.CreateProcess _posixsubprocess.fork_exec subprocess.Popen "
+        "os.system os.exec os.posix_spawn os.fork os.forkpty os.spawn os.startfile"
+    ).split()
+)
+_AUDIT_EVENTS = _PROCESS_EVENTS.union(
+    (
+        "os.rename os.remove os.rmdir os.mkdir os.truncate os.link os.symlink "
+        "_thread.start_new_thread _thread.start_joinable_thread cpython.PyInterpreterState_New "
+        "socket.connect open mmap.__new__ sqlite3.connect"
+    ).split()
+)
+
+
 def _audit(event: str, args: tuple[Any, ...]) -> None:
     rec = _active
-    if rec is None:
+    if rec is None or event not in _AUDIT_EVENTS:
         return
     if getattr(_local, "event", None) == (rec, event):
         _local.event = None
         return
+    with _calling(event):
+        with _state_lock:
+            rec = _active
+        if rec is not None:
+            _audit_event(rec, event, args)
+
+
+def _audit_event(rec: _Recorder, event: str, args: tuple[Any, ...]) -> None:
     if event in ("_thread.start_new_thread", "_thread.start_joinable_thread"):
         # Thread.start passes its bound _bootstrap to both primitives.
         target = args[0] if args else None
@@ -509,19 +557,7 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         if address is None or args[1] != address:
             return
         event = "multiprocessing.forkserver"
-    if event in (
-        "multiprocessing.forkserver",
-        "_winapi.CreateProcess",
-        "_posixsubprocess.fork_exec",
-        "subprocess.Popen",
-        "os.system",
-        "os.exec",
-        "os.posix_spawn",
-        "os.fork",
-        "os.forkpty",
-        "os.spawn",
-        "os.startfile",
-    ):
+    if event in _PROCESS_EVENTS:
         rec.issue(f"{event} under {rec.root}: run in the recording process")
         return
     if event == "open":
@@ -549,16 +585,6 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         if database is None:
             return
         args = (database,)
-    elif event not in (
-        "os.rename",
-        "os.remove",
-        "os.rmdir",
-        "os.mkdir",
-        "os.truncate",
-        "os.link",
-        "os.symlink",
-    ):
-        return
     paths = [(args[0], None)]
     if event in ("os.rename", "os.link"):
         paths = [(args[0], args[2]), (args[1], args[3])]
@@ -568,8 +594,8 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         paths = [(args[0], args[-1])]
     for value, directory in paths:
         value = operator.index(value) if isinstance(value, int) else _name(value)
-        with _current() as rec:
-            if rec is None:
+        with _state_lock:
+            if _active is not rec:
                 return
             # CPython uses -1 in audit payloads for an omitted dir_fd.
             path = rec.path(value, None if directory == -1 else directory, call=event)
@@ -578,16 +604,6 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
                 hint = "use ordinary files" if links else "use open or os functions"
                 rec.issues.append(f"{event} outside recorder: {rec.root / path}; {hint}")
                 break
-
-
-def _watch_raw_thread(original: Callable[..., Any]) -> Callable[..., Any]:
-    # 3.11 has no thread-start audit event.
-    @wraps(original)
-    def start(*args: Any, **kw: Any) -> Any:
-        _audit("_thread.start_new_thread", args)
-        return original(*args, **kw)
-
-    return start
 
 
 def _name(value: Any) -> str | bytes:
@@ -744,12 +760,7 @@ def _path_step(call: str, original: Callable[..., Any], args: tuple[Any, ...], k
                 else:
                     kw["path"] = absolute
     with _expect(rec, "open"):
-        result = original(*args, **kw)
-    if _active is not rec:
-        with _current() as current:
-            if current is not None:
-                current.untracked("os.open", result, current.issues)
-    return result
+        return original(*args, **kw)
 
 
 def _write(
@@ -780,6 +791,7 @@ def _write(
 
 
 def _fd_step(
+    flight: _Call,
     fd: int,
     call: str,
     original: Callable[..., Any],
@@ -790,11 +802,8 @@ def _fd_step(
 ) -> Any:
     if call in _MOVES:
         with _current() as rec:
-            if rec is None:
-                return original(*args, **kw)
-            # Read-only handles need neither an identity check nor a locked read.
-            entry = rec.fds.get(fd)
-            if entry and entry.flags & (os.O_RDWR | os.O_WRONLY) and rec.use(fd):
+            entry = rec.fds.get(fd) if rec else None
+            if rec and entry and entry.flags & (os.O_RDWR | os.O_WRONLY) and rec.use(fd):
                 return original(*args, **kw)
         return original(*args, **kw)
 
@@ -831,87 +840,73 @@ def _fd_step(
                     rec.issues.extend(pending)
                 return result
         if entry is not None:
-            if call == "close":
-                result = original(*args, **kw)
-                rec.fds.pop(fd, None)
-                return result
-            elif call == "dup":
-                result = original(*args, **kw)
-                rec.fds[result] = entry
-                return result
+            if call in _WRITES and not raw:
+                return _write(rec, fd, entry, call, original, args, kw)
             elif call in ("truncate", "ftruncate"):
                 with _expect(rec, "os.truncate"):
                     result = original(*args, **kw)
                 size = result if raw else args[1] if len(args) > 1 else kw["length"]
                 rec.emit(Truncate(entry.node, size, rec.paths[entry.node]))
                 return result
-            elif call == "write" and raw:
+            elif call in ("close", "dup", "write", "fsync", "fdatasync", "fcntl.F_FULLFSYNC"):
                 result = original(*args, **kw)
-                if result:
-                    rec.written(fd, entry, args[0], result)
+                if call == "close":
+                    rec.fds.pop(fd, None)
+                elif call == "dup":
+                    rec.fds[result] = entry
+                elif call == "write":
+                    if result:
+                        rec.written(fd, entry, args[0], result)
+                else:
+                    rec.synced(entry)
                 return result
-            elif call in _WRITES:
-                return _write(rec, fd, entry, call, original, args, kw)
-            elif call in ("fsync", "fdatasync", "fcntl.F_FULLFSYNC"):
-                result = original(*args, **kw)
-                rec.synced(entry)
-                return result
-            else:
-                pending.append(f"{label}: {rec.paths[entry.node]}; use ordinary writes")
+            pending.append(f"{label}: {rec.paths[entry.node]}; use ordinary writes")
 
         if info is not None:
-            _unlocked[id(pending)] = (threading.current_thread(), fd, info)
+            flight.unlocked = (fd, info)
 
     # Pipes, devices and unsupported transfers can block on another worker.
-    try:
-        if call in ("truncate", "ftruncate"):
-            with _expect(rec, "os.truncate"):
-                result = original(*args, **kw)
-        else:
+    if call in ("truncate", "ftruncate"):
+        with _expect(rec, "os.truncate"):
             result = original(*args, **kw)
-        if pending or _active is not rec:
-            with _current() as current:
-                if current is rec:
-                    rec.issues.extend(pending)
-                elif current is not None:
-                    if info is not None:
-                        current.untracked(label, fd, current.issues, info)
-                    elif pending:
-                        current.issues.append(f"{label}: unknown descriptor across recordings")
-        return result
-    finally:
-        if info is not None:
-            _unlocked.pop(id(pending), None)
+    else:
+        result = original(*args, **kw)
+    if pending:
+        with _state_lock:
+            if _active is rec:
+                rec.issues.extend(pending)
+    return result
 
 
 def _intercept(call: str, original: Callable[..., Any]) -> Callable[..., Any]:
     @wraps(original)
     def wrapper(*args: Any, **kw: Any) -> Any:
-        if _active is None:
-            return original(*args, **kw)
-        args = _arguments(call, args, kw)
-        if call in ("sync", "chdir", "fchdir"):
-            with _current() as rec:
-                result = original(*args, **kw)
-                if call == "sync" and rec is not None:
-                    rec.emit(SyncAll())
-                return result
-        fd: Any = args[0] if args else kw.get("path" if call == "truncate" else "fd")
-        if call in _PATHS or (call == "truncate" and not isinstance(fd, int)):
-            return _path_step(call, original, args, kw)
-        if call == "sendfile":
-            fd = args[0] if args else kw.get("out_fd")
-        elif call in ("copy_file_range", "splice"):
-            fd = args[1] if len(args) > 1 else kw.get("dst")
-        elif call in ("readinto", "readv", "preadv"):
-            # A traceback can keep args alive. Release every export even if
-            # acquiring a later buffer fails, and do it outside the lock.
-            with ExitStack() as stack:
-                buffers = [args[1]] if call == "readinto" else args[1]
-                views = [stack.enter_context(memoryview(b)) for b in buffers]
-                prepared = views[0] if call == "readinto" else views
-                return _fd_step(fd, call, original, (fd, prepared, *args[2:]), kw)
-        return _fd_step(fd, call, original, args, kw)
+        with _calling(f"os.{call}") as flight:
+            if _active is None:
+                return original(*args, **kw)
+            args = _arguments(call, args, kw)
+            if call in ("sync", "chdir", "fchdir"):
+                with _current() as rec:
+                    result = original(*args, **kw)
+                    if call == "sync" and rec:
+                        rec.emit(SyncAll())
+                    return result
+            fd: Any = args[0] if args else kw.get("path" if call == "truncate" else "fd")
+            if call in _PATHS or (call == "truncate" and not isinstance(fd, int)):
+                return _path_step(call, original, args, kw)
+            if call == "sendfile":
+                fd = args[0] if args else kw.get("out_fd")
+            elif call in ("copy_file_range", "splice"):
+                fd = args[1] if len(args) > 1 else kw.get("dst")
+            elif call in ("readinto", "readv", "preadv"):
+                # A traceback can keep args alive. Release every export even if
+                # acquiring a later buffer fails, and do it outside the lock.
+                with ExitStack() as stack:
+                    buffers = [args[1]] if call == "readinto" else args[1]
+                    views = [stack.enter_context(memoryview(b)) for b in buffers]
+                    prepared = views[0] if call == "readinto" else views
+                    return _fd_step(flight, fd, call, original, (fd, prepared, *args[2:]), kw)
+            return _fd_step(flight, fd, call, original, args, kw)
 
     return wrapper
 
@@ -921,29 +916,38 @@ _T = TypeVar("_T")
 
 class _Raw(io.FileIO):
     def _step(self, call: str, method: Callable[..., _T], *args: Any) -> _T:
-        if _active is None or self.closed:
-            return method(*args)
-        return cast(_T, _fd_step(self.fileno(), call, method, args, {}, raw=True))
+        with _calling(call) as flight:
+            if _active is None or self.closed:
+                return method(*args)
+            fd = self.fileno()
+            if call == "readinto":
+                with memoryview(args[0]) as view:
+                    return cast(_T, _fd_step(flight, fd, call, method, (view,), {}, raw=True))
+            if call == "write":
+                args = (_payload(args[0]),)
+            else:
+                args = tuple(None if arg is None else operator.index(arg) for arg in args)
+            return cast(_T, _fd_step(flight, fd, call, method, args, {}, raw=True))
 
     def write(self, b: Any, /) -> int:
-        return self._step("write", super().write, _payload(b))
+        return self._step("write", super().write, b)
 
     def truncate(self, size: Any = None, /) -> int:
-        return self._step("truncate", super().truncate, None if size is None else operator.index(size))
+        return self._step("truncate", super().truncate, size)
 
     def seek(self, offset: Any, whence: Any = 0, /) -> int:
-        return self._step("seek", super().seek, operator.index(offset), operator.index(whence))
+        return self._step("seek", super().seek, offset, whence)
 
     def read(self, size: Any = -1, /) -> bytes:
-        return self._step("read", super().read, -1 if size is None else operator.index(size))
+        return self._step("read", super().read, size)
 
     def readall(self) -> bytes:
         return self._step("readall", super().readall)
 
     def readinto(self, b: Any, /) -> int:
-        with memoryview(b) as view:
-            return self._step("readinto", super().readinto, view)
+        return self._step("readinto", super().readinto, b)
 
+    @_calling("close")
     def close(self) -> None:
         with _current() as rec:
             if rec is not None and super().closefd and not super().closed:
@@ -959,6 +963,7 @@ def _opener(path: Any, flags: int) -> int:
     return os.open(path, flags, 0o666)
 
 
+@_calling("open")
 def _open(
     file: Any,
     mode: str = "r",
@@ -978,64 +983,46 @@ def _open(
     pending: list[str] = []
     # An unresolved path still needs the raw layer: creation or truncation
     # can succeed even if setting up the text wrapper later fails.
+    outside = False
     with _current() as rec:
-        if rec is None:
-            return _original_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
-        outside = (
-            not isinstance(file, int)
-            and opener is None
-            and rec.path(file, call=modifying, pending=pending) is None
-            and not pending
-        )
+        if rec and not isinstance(file, int) and opener is None:
+            outside = rec.path(file, call=modifying, pending=pending) is None and not pending
     # A relative name may move inside the root before the actual open.
-    if outside and os.path.isabs(file):
-        stream = _original_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
-        if modifying and _active is not rec:
-            fd = stream.fileno()
-            with _current() as current:
-                if current is not None:
-                    current.untracked("open", fd, current.issues)
-        return stream
+    if rec is None or (outside and os.path.isabs(file)):
+        return _original_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
     binary = "b" in mode
     if len(set(mode)) != len(mode) or (binary and "t" in mode):
         raise ValueError(f"invalid mode: {mode!r}")
     if binary and any(opt is not None for opt in (encoding, errors, newline)):
         raise ValueError("binary mode doesn't take an encoding, errors or newline argument")
     if binary and buffering == 1:
-        warnings.warn("line buffering isn't supported in binary mode", RuntimeWarning, stacklevel=2)
+        warnings.warn("line buffering isn't supported in binary mode", RuntimeWarning, stacklevel=3)
         buffering = -1
     # os.open records creation/truncation even if building a later layer fails.
     # tempfile passes its directory here and opens the actual file in its opener.
     raw_mode = str.__str__(mode.replace("t", ""))
-    info = None
-    if isinstance(file, int):
-        with _current() as rec:
-            if rec is None:
-                return _original_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
-            entry = rec.use(file)
-            if entry:
-                # FileIO can seek to EOF on a shared descriptor in append mode.
-                with _expect(rec, "open"):
+    with _expect(rec, "open"):
+        if isinstance(file, int):
+            with _state_lock:
+                entry = rec.use(file) if _active is rec else None
+                if entry:
+                    # FileIO can seek to EOF on a shared descriptor in append mode.
                     raw = _Raw(file, raw_mode, closefd)
-            elif modifying:
-                info = rec.untracked("open", file, pending)
-        if not entry:
-            with _expect(rec, "open"):
+                elif modifying and _active is rec:
+                    rec.untracked("open", file, pending)
+            if not entry:
                 raw = _Raw(file, raw_mode, closefd)
-    else:
-        with _expect(rec, "open"):
+        else:
             raw = _Raw(file, raw_mode, closefd, opener=opener if opener is not None else _opener)
     try:
-        with _current() as current:
-            if current is rec:
+        with _state_lock:
+            if _active is rec:
                 rec.issues.extend(pending)
-            elif current is not None and info is not None:
-                current.untracked("open", file, current.issues, info)
-            if current is not None and not isinstance(file, int) and raw.writable():
-                if current.use(raw.fileno()) is None:
-                    current.untracked("open", raw.fileno(), current.issues)
-                elif current is rec and outside:
-                    current.issues.append(f"open: working directory changed while opening {file}")
+                if not isinstance(file, int) and raw.writable():
+                    if rec.use(raw.fileno()) is None:
+                        rec.untracked("open", raw.fileno(), rec.issues)
+                    elif outside:
+                        rec.issues.append(f"open: working directory changed while opening {file}")
         if buffering == 0:
             if not binary:
                 raise ValueError("can't have unbuffered text I/O")
@@ -1080,29 +1067,30 @@ def _aliases(functions: dict[int, Any]) -> Iterator[tuple[dict[str, Any], str, A
 def _watch_fullfsync(original: Callable[..., Any], fullfsync: int) -> Callable[..., Any]:
     @wraps(original)
     def fcntl(fd: Any, cmd: Any, /, *args: Any) -> Any:
-        if _active is None:
-            return original(fd, cmd, *args)
-        command = operator.index(cmd)
-        if command != fullfsync:
-            return original(fd, command, *args)
-        number = _fileno(fd)
-        if args and not isinstance(args[0], (int, bytes, str)):
-            value = args[0]
-            prepared = operator.index(value) if hasattr(type(value), "__index__") else _payload(value)
-            args = (prepared, *args[1:])
-        return _fd_step(number, "fcntl.F_FULLFSYNC", original, (number, command, *args), {})
+        with _calling("fcntl.fcntl") as flight:
+            if _active is None:
+                return original(fd, cmd, *args)
+            command = operator.index(cmd)
+            if command != fullfsync:
+                return original(fd, command, *args)
+            number = _fileno(fd)
+            if args and not isinstance(args[0], (int, bytes, str)):
+                value = args[0]
+                prepared = operator.index(value) if hasattr(type(value), "__index__") else _payload(value)
+                args = (prepared, *args[1:])
+            return _fd_step(flight, number, "fcntl.F_FULLFSYNC", original, (number, command, *args), {})
 
     return fcntl
 
 
-def _watch_fork_exec(original: Callable[..., Any]) -> Callable[..., Any]:
-    # multiprocessing.spawn calls this directly without an audit event before 3.14.
+def _watch_start(original: Callable[..., Any], event: str) -> Callable[..., Any]:
+    # Older CPython versions omit these thread/process audit events.
     @wraps(original)
-    def fork_exec(*args: Any, **kwargs: Any) -> Any:
-        _audit("_posixsubprocess.fork_exec", ())
-        return original(*args, **kwargs)
+    def start(*args: Any, **kw: Any) -> Any:
+        _audit(event, args)
+        return original(*args, **kw)
 
-    return fork_exec
+    return start
 
 
 @contextmanager
@@ -1116,32 +1104,25 @@ def _patches() -> Iterator[None]:
             saved.append((namespace, name, namespace[name], value))
             namespace[name] = value
 
+    def intercept(module: ModuleType, name: str, wrapper: Any) -> None:
+        replacements[id(vars(module)[name])] = wrapper
+        patch(vars(module), name, wrapper)
+
     try:
         if sys.version_info < (3, 12):
             for name in ("start_new_thread", "start_new"):
-                original = vars(_thread)[name]
-                wrapped = _watch_raw_thread(original)
-                replacements[id(original)] = wrapped
-                patch(vars(_thread), name, wrapped)
+                intercept(_thread, name, _watch_start(vars(_thread)[name], "_thread.start_new_thread"))
         if os.name == "posix":
             native = import_module("_posixsubprocess")
-            wrapped = _watch_fork_exec(native.fork_exec)
-            replacements[id(native.fork_exec)] = wrapped
-            patch(vars(native), "fork_exec", wrapped)
+            intercept(native, "fork_exec", _watch_start(native.fork_exec, "_posixsubprocess.fork_exec"))
         if sys.platform == "darwin":
             fcntl = import_module("fcntl")
-            wrapped = _watch_fullfsync(fcntl.fcntl, fcntl.F_FULLFSYNC)
-            replacements[id(fcntl.fcntl)] = wrapped
-            patch(vars(fcntl), "fcntl", wrapped)
+            intercept(fcntl, "fcntl", _watch_fullfsync(fcntl.fcntl, fcntl.F_FULLFSYNC))
         for name in _OS:
             if name in vars(os):
-                original = vars(os)[name]
-                wrapped = _intercept(name, original)
-                replacements[id(original)] = wrapped
-                patch(vars(os), name, wrapped)
+                intercept(os, name, _intercept(name, vars(os)[name]))
         for module in (io, builtins):
-            replacements[id(vars(module)["open"])] = _open
-            patch(vars(module), "open", _open)
+            intercept(module, "open", _open)
         originals = {id(new): old for _, _, old, new in saved}
         for namespace, key, replacement in _aliases(replacements):
             patch(namespace, key, replacement)
@@ -1185,6 +1166,33 @@ def _portable_copy(fallback: Any) -> Iterator[None]:
         cls._copy_from_file = original
 
 
+def _begin(root: Path, on_op: Callable[[int, Op], None] | None) -> tuple[_Recorder, set[threading.Thread]]:
+    global _active, _waiting
+    owner = threading.current_thread()
+    root = Path(os.fsdecode(root))
+    deadline = time.monotonic() + 1
+    while True:
+        # enumerate takes a lock of its own, so never call it under ours.
+        before = set(threading.enumerate())
+        with _state_lock:
+            busy = [c for c in _inflight.copy() if c.thread is not owner]
+            _waiting = owner if busy else None
+            if not busy:
+                try:
+                    location = _stored(root)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise UntrackedIOError(diagnostic(f"cannot resolve root {root}: {exc}")) from exc
+                rec = _Recorder(location, on_op)
+                _active = rec
+                return rec, before
+        if time.monotonic() >= deadline:
+            calls = ", ".join(sorted({f"{c.thread.name} in {c.name}" for c in busy}))
+            raise UnsupportedOperationError(
+                diagnostic(f"busy threads: {calls}; let them finish or join them before the next recording")
+            )
+        time.sleep(0.001)
+
+
 def record(
     root: Path,
     run: Callable[[Path], object],
@@ -1195,28 +1203,22 @@ def record(
 
     on_op observes each prefix under the recorder lock and must not wait for other threads.
     """
-    global _active, _installed
-    if not _lock.acquire(blocking=False):
+    global _active, _installed, _waiting
+    if not _record_guard.acquire(blocking=False):
         raise RuntimeError("record is not reentrant")
     try:
         if not _installed:
             sys.addaudithook(_audit)
             _installed = True
-        try:
-            location = _stored(root)
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise UntrackedIOError(diagnostic(f"cannot resolve root {root}: {exc}")) from exc
-        rec = _Recorder(location, on_op)
+        # Installing patches may acquire import locks.
         with _patches():
-            before = set(threading.enumerate())
-            _active = rec
             try:
+                rec, before = _begin(root, on_op)
                 run(root)
                 rec.wait_for_workers(before)
-            except BaseException:
-                with rec.lock:
-                    _active = None
-                raise
+            finally:
+                with _state_lock:
+                    _waiting = _active = None
         return rec.finish()
     finally:
-        _lock.release()
+        _record_guard.release()

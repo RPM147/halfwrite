@@ -239,3 +239,69 @@ def record_and_compare_in(root, run):
     root.mkdir()
     setup(root)
     return record_and_compare(root, run)
+
+
+def test_several_busy_background_threads_do_not_hold_off_a_recording(tmp_path):
+    """Their calls overlap all the time, so waiting for one quiet moment by chance is not enough."""
+    captured, stop = [], threading.Event()
+    (tmp_path / "first").mkdir()
+    record(tmp_path / "first", lambda _: captured.append(os.lseek))
+    with open(tmp_path / "other", "wb", buffering=0) as other:
+
+        def spin():
+            while not stop.is_set():
+                captured[0](other.fileno(), 0, os.SEEK_SET)
+
+        threads = [threading.Thread(target=spin, daemon=True) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        try:
+            for i in range(10):
+                root = tmp_path / f"r{i}"
+                root.mkdir()
+                record(root, lambda r: (r / "f").write_bytes(b"ok"))
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+
+
+def test_open_warnings_point_at_the_caller(tmp_path):
+    def run(root):
+        with pytest.warns(RuntimeWarning, match="line buffering") as caught:
+            open(root / "f", "wb", buffering=1).close()
+        assert caught[0].filename == __file__
+
+    record(tmp_path, run)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+@pytest.mark.filterwarnings("ignore:.*fork.*:DeprecationWarning")
+def test_a_forked_child_can_record_while_the_parent_has_a_call_in_flight(tmp_path):
+    captured, entered, release = [], threading.Event(), threading.Event()
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    record(tmp_path / "first", lambda _: captured.append(os.open))
+
+    class Name:
+        def __fspath__(self):
+            entered.set()
+            release.wait(20)
+            return os.devnull
+
+    thread = threading.Thread(target=lambda: os.close(captured[0](Name(), os.O_RDONLY)))
+    thread.start()
+    assert entered.wait(5)
+    try:
+        child = os.fork()
+        if not child:
+            code = 1
+            try:
+                record(tmp_path / "second", lambda r: (r / "f").write_bytes(b"ok"))
+                code = 0
+            finally:
+                os._exit(code)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+    finally:
+        release.set()
+        thread.join()

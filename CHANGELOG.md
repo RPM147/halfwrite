@@ -3,6 +3,7 @@
 ## 0.3.0
 
 - Files may be saved from worker threads: `threading.Thread`, `ThreadPoolExecutor`, `asyncio.to_thread`. The observed order of operations is tested. Threads that are still alive when `run` returns make the result inconclusive.
+- A test waits for file operations that a thread of an earlier test has not finished yet. If they take longer than a second, the result is inconclusive and names the thread.
 - Reports say how many threads were involved, if more than one.
 
 ## 0.2.0

@@ -77,6 +77,7 @@ The functions must be ordinary functions. For async code, call `asyncio.run(...)
 Files may be saved from worker threads: `threading.Thread`, `ThreadPoolExecutor`, `asyncio.to_thread`. Two rules:
 
 - **Everything must be finished when `run` returns.** Join threads and shut executors down inside `run` (`with ThreadPoolExecutor() as pool:`; `asyncio.run` does it for you). A thread that is still alive could write later, so the result is an `InconclusiveError`. This also applies to a global executor whose idle workers have touched the files. A task that you handed to such an executor and that has not touched a file yet is invisible to halfwrite: wait for its result inside `run`.
+- **A test does not start while an earlier one is still busy.** If a test fails or times out and leaves a thread in the middle of a file operation, the next test waits up to a second for that operation and is otherwise inconclusive; the message names the thread. This includes a background thread that blocks in `os.read` on a pipe. A leftover thread that is between two operations when the next test starts cannot be recognised, so join your threads in a `finally`.
 - **Only the order that happened is tested.** Your threads run once, and halfwrite tests crashes in the order of file operations it observed. It does not search for other interleavings, so a pass says nothing about race conditions. The report mentions it if more than one thread was involved.
 
 ### Too many states
