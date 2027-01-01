@@ -414,7 +414,7 @@ def test_long_trace_and_directory_hint(tmp_path: Path) -> None:
     rec = Recording({}, {0: {}}, (Link(0, "f", 1, False),) + (Write(1, 0, b"x", "f"),) * 50)
     state = CrashState("power", 51, True, {}, {1: "lost"})
     report = failure_report(rec, state, tmp_path, AssertionError("missing"), True)
-    assert "sync the directory" in report and "..." in report
+    assert ("sync the directory" in report) == (os.name != "nt") and "..." in report
     assert "create" in report and "51  write" in report and len(report.splitlines()) < 25
 
 

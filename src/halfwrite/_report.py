@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,8 +48,10 @@ def _hint(recording: Recording, state: CrashState, initial: Tree, done_check: bo
         last = ops[-1]
         if isinstance(last, Truncate) and last.size == 0 and initial.get(last.path):
             return "write to a temp file and use os.replace instead of truncating in place"
-    if done_check and any(i > first and isinstance(ops[i - 1], Link | Unlink | Rename) for i in state.lost):
-        return "sync the directory after changing its entries"
+    # Python cannot sync a directory on Windows.
+    if os.name != "nt" and done_check:
+        if any(i > first and isinstance(ops[i - 1], Link | Unlink | Rename) for i in state.lost):
+            return "sync the directory after changing its entries"
 
     # Match the renamed node, since the same path may have been reused.
     dirs = {node: entries.copy() for node, entries in recording.dirs.items()}

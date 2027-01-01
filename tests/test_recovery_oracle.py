@@ -17,7 +17,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from test_model_oracle import contents, directories_after, durable_metadata, is_metadata, persist_all, trees
 
-from halfwrite import check_crash_safety
+from halfwrite import CrashSafetyError, check_crash_safety
 from halfwrite._ops import Truncate, Write
 from halfwrite._recorder import record
 
@@ -230,3 +230,28 @@ def test_every_pair_of_crashes_is_judged(tmp_path_factory, models, program):
             assert got_done == want_done
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_the_hint_to_sync_a_directory_appears_only_where_that_is_possible(tmp_path):
+    def recover(root):
+        if (root / "wal").exists() and (root / "wal").read_bytes() == b"new":
+            (root / "done").touch()
+            with open(root / "wal", "r+b") as wal:
+                wal.truncate(0)
+
+    def run(root):
+        with open(root / "wal", "r+b", buffering=0) as wal:
+            wal.write(b"new")
+            os.fsync(wal.fileno())
+
+    with pytest.raises(CrashSafetyError) as caught:
+        check_crash_safety(
+            run,
+            lambda root: True,
+            setup=lambda root: (root / "wal").write_bytes(b"old"),
+            recover=recover,
+            check_done=lambda root: (root / "done").exists(),
+            workdir=tmp_path,
+        )
+    assert "create  done" in str(caught.value)
+    assert ("sync the directory" in str(caught.value)) == (not NT)
