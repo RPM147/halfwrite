@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import sys
+import tempfile
 import threading
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -17,6 +19,7 @@ from halfwrite import (
     InvalidCheckError,
     Report,
     StateLimitError,
+    UnsupportedOperationError,
     UntrackedIOError,
     _runner,
     check_crash_safety,
@@ -130,7 +133,7 @@ def test_zero_operations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("name", ["setup", "run", "check", "check_done"])
+@pytest.mark.parametrize("name", ["setup", "run", "recover", "check", "check_done"])
 def test_async_callback(tmp_path: Path, name: str) -> None:
     async def body(root: Path) -> None:
         pytest.fail("must not run")
@@ -495,3 +498,479 @@ def test_worker_verdict(tmp_path: Path, method: str, broken: bool) -> None:
         report = check_crash_safety(run, check, setup=setup, workdir=tmp_path)
         assert report.threads == 2
         assert str(report).endswith(" (observed order of 2 threads)")
+
+
+def _sync(path: Path) -> None:
+    with path.open("r+b") as stream:
+        os.fsync(stream.fileno())
+
+
+def _sync_dir(path: Path) -> None:
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _old(root: Path) -> None:
+    (root / "data").write_bytes(b"old")
+
+
+def _valid(root: Path) -> bool:
+    return (root / "data").read_bytes() in (b"old", b"new")
+
+
+def _new(root: Path) -> bool:
+    return (root / "data").read_bytes() == b"new"
+
+
+def test_kill_then_power_loses_run_data_after_recovery_rename(tmp_path: Path) -> None:
+    def save(root: Path) -> None:
+        temp = root / "tmp"
+        temp.write_bytes(b"hello")
+        _sync(temp)
+        temp.replace(root / "data")
+
+    def repair(root: Path, *, sync: bool = False) -> None:
+        temp = root / "tmp"
+        if temp.exists() and temp.read_bytes() == b"hello":
+            if sync:
+                _sync(temp)
+            temp.replace(root / "data")
+
+    def check(root: Path) -> bool:
+        return (root / "data").read_bytes() in (b"old", b"hello")
+
+    for models in (("kill",), ("power",)):
+        check_crash_safety(save, check, setup=_old, recover=repair, models=models, workdir=tmp_path)
+    with pytest.raises(CrashSafetyError) as caught:
+        check_crash_safety(save, check, setup=_old, recover=repair, workdir=tmp_path)
+    error = caught.value
+    assert error.state == CrashState("power", 3, False, {"data": b""}, {2: "lost"})
+    assert error.report == str(error)
+    assert error.report.startswith("a power loss during recovery breaks the check\n")
+    assert "2  write   tmp  5 bytes at 0" in error.report and "LOST: not synced" in error.report
+    assert (
+        ">>> process kill after step 2 of 4\nrecover starts\n   3  rename  tmp -> data\n >>> power loss"
+        in (error.report)
+    )
+    assert "files after the second restart:" in error.report
+    assert "check failed after recover: AssertionError: check returned False" in error.report
+    assert "hint: sync tmp (flush, then os.fsync) before renaming it" in error.report
+    assert "not executed" not in error.report
+    check_crash_safety(save, check, setup=_old, recover=partial(repair, sync=True), workdir=tmp_path)
+
+
+def _publish(root: Path) -> None:
+    tmp = root / "tmp"
+    tmp.write_bytes(b"new")
+    _sync(tmp)
+    tmp.replace(root / "wal")
+    _sync_dir(root)
+
+
+def _redo(root: Path, *, sync: bool = True) -> None:
+    wal = root / "wal"
+    if wal.exists():
+        data = root / "staged"
+        data.write_bytes(wal.read_bytes())
+        if sync:
+            _sync(data)
+        data.replace(root / "data")
+        wal.unlink()
+
+
+def test_redo_journal_and_early_unlink(tmp_path: Path) -> None:
+    def save(root: Path) -> None:
+        _publish(root)
+        _redo(root)
+
+    result = check_crash_safety(save, _valid, setup=_old, recover=_redo, check_done=_new, workdir=tmp_path)
+    assert result.recovery_states > 0
+    with pytest.raises(CrashSafetyError, match="power loss during recovery") as caught:
+        check_crash_safety(
+            save, _valid, setup=_old, recover=partial(_redo, sync=False), check_done=_new, workdir=tmp_path
+        )
+    assert "wal" not in caught.value.state.tree
+    assert caught.value.state.tree["data"] not in (b"old", b"new")
+
+
+def test_non_idempotent_append_fails_only_after_restart(tmp_path: Path) -> None:
+    def append(root: Path) -> None:
+        wal = root / "wal"
+        if wal.exists():
+            with (root / "data").open("ab") as stream:
+                stream.write(wal.read_bytes())
+            wal.unlink()
+
+    def check(root: Path) -> bool:
+        return (root / "data").read_bytes() in (b"old", b"oldnew")
+
+    with pytest.raises(CrashSafetyError, match="process kill during recovery") as caught:
+        check_crash_safety(_publish, check, setup=_old, recover=append, models=("kill",), workdir=tmp_path)
+    assert caught.value.state.tree == {"data": b"oldnew", "wal": b"new"}
+    assert "unlink  wal  (not executed)" in caught.value.report
+
+
+def test_check_done_on_tree_already_seen_without_done(tmp_path: Path) -> None:
+    def save(root: Path) -> None:
+        (root / "wal").write_bytes(b"new")
+        _sync(root / "wal")
+        _sync_dir(root)
+
+    def recover(root: Path) -> None:
+        wal = root / "wal"
+        if wal.exists():
+            data = wal.read_bytes()
+            wal.unlink()
+            (root / "data").write_bytes(data)
+
+    with pytest.raises(CrashSafetyError, match="during recovery breaks the check_done") as caught:
+        check_crash_safety(
+            save, _pass, setup=_old, recover=recover, check_done=_new, models=("kill",), workdir=tmp_path
+        )
+    assert caught.value.state.tree == {"data": b"old"}
+    assert caught.value.state.done
+    assert "check_done failed after recover" in caught.value.report
+    assert (caught.value.state_dir / "data").read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("models", [("power",), ("kill", "power")])
+def test_lossless_power_base_is_durable(tmp_path: Path, models: tuple[str, ...]) -> None:
+    def append(root: Path, data: bytes) -> None:
+        with (root / "f").open("ab") as stream:
+            stream.write(data)
+
+    def recover(root: Path) -> None:
+        if _read(root) == b"A\n":
+            append(root, b"B\n")
+
+    with pytest.raises(CrashSafetyError, match="power loss during recovery") as caught:
+        check_crash_safety(
+            partial(append, data=b"A\n"),
+            lambda root: _read(root) != b"A\n\0\0",
+            setup=lambda root: (root / "f").touch(),
+            recover=recover,
+            models=models,
+            workdir=tmp_path,
+        )
+    assert caught.value.report.count(">>> power loss") == 2
+    assert "   2  write   f  2 bytes at 2" in caught.value.report
+    assert "LOST: size only" in caught.value.report
+    assert _read(caught.value.state_dir) == b"A\n\0\0"
+
+
+def test_equal_kill_trees_keep_different_pending_writes(tmp_path: Path) -> None:
+    def save(root: Path) -> None:
+        with (root / "f").open("wb", buffering=0) as stream:
+            stream.write(b"A")
+            stream.truncate(0)
+
+    def recover(root: Path) -> None:
+        if not _read(root):
+            (root / "marker").touch()
+
+    def check(root: Path) -> bool:
+        return not (_read(root) == b"A" and (root / "marker").exists())
+
+    with pytest.raises(CrashSafetyError, match="during recovery") as caught:
+        check_crash_safety(
+            save, check, setup=lambda root: (root / "f").touch(), recover=recover, workdir=tmp_path
+        )
+    assert ">>> process kill after step" in caught.value.report
+    assert caught.value.state.tree == {"f": b"A", "marker": b""}
+
+
+def test_power_timeline_uses_done_witness(tmp_path: Path) -> None:
+    def save(root: Path) -> None:
+        (root / "f").write_bytes(b"x")
+        _sync(root / "f")
+
+    def repair(root: Path) -> None:
+        if (root / "marker").exists() and (root / "f").exists():
+            (root / "failed").touch()
+        (root / "marker").touch()
+        (root / "f").unlink(missing_ok=True)
+
+    def done(root: Path) -> bool:
+        return not (root / "failed").exists()
+
+    with pytest.raises(CrashSafetyError, match="during recovery breaks the check_done") as caught:
+        check_crash_safety(save, _pass, recover=repair, check_done=done, workdir=tmp_path)
+    report = caught.value.report
+    assert "   3  fsync   f\n >>> power loss\nrecover starts\n   4  create  marker" in report
+    assert "   5  unlink  f  (not executed)" in report
+    assert caught.value.state.tree == {"f": b"x", "marker": b""}
+
+
+def test_lost_run_write_in_power_timeline(tmp_path: Path) -> None:
+    def recover(root: Path) -> None:
+        if (root / "f").exists() and _read(root) == b"a":
+            if (root / "started").exists():
+                raise ValueError("torn twice")
+            (root / "started").touch()
+
+    with pytest.raises(CrashSafetyError, match="power loss during recovery breaks recover") as caught:
+        check_crash_safety(
+            lambda root: (root / "f").write_bytes(b"ab"),
+            _pass,
+            recover=recover,
+            models=("power",),
+            workdir=tmp_path,
+        )
+    assert "LOST: torn at 1 of 2 bytes\n >>> power loss\nrecover starts\n   3  create" in caught.value.report
+    assert caught.value.state.crash_after == 1 and caught.value.state.lost == {}
+
+
+@pytest.mark.parametrize("phase", ["recover", "check"])
+def test_failure_on_first_crash_after_mutation(tmp_path: Path, phase: str) -> None:
+    def repair(root: Path) -> None:
+        if (root / "f").exists() and not _read(root):
+            (root / "f").write_bytes(b"bad")
+            if phase == "recover":
+                raise ValueError("incomplete")
+
+    with pytest.raises(CrashSafetyError) as caught:
+        check_crash_safety(
+            lambda root: (root / "f").write_bytes(b"ok"),
+            lambda root: not (root / "f").exists() or _read(root) == b"ok",
+            recover=repair,
+            workdir=tmp_path,
+        )
+    assert _read(caught.value.state_dir) == b""
+    assert "files after the restart:" in caught.value.report
+    if phase == "recover":
+        assert "after step 1 of 2 breaks recover" in caught.value.report
+        assert "recover failed: ValueError: incomplete" in caught.value.report
+    else:
+        assert "after step 1 of 2 breaks the check" in caught.value.report
+        assert "check failed after recover: AssertionError" in caught.value.report
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_second_recovery_exception_and_unsupported_io(tmp_path: Path, unsupported: bool) -> None:
+    def repair(root: Path) -> None:
+        if (root / "marker").exists():
+            (root / "marker").unlink()
+            if unsupported:
+                sys.audit("os.system", "unused")
+            raise LookupError("restarted twice")
+        (root / "marker").touch()
+
+    with pytest.raises(UnsupportedOperationError if unsupported else CrashSafetyError) as caught:
+        check_crash_safety(lambda root: (root / "f").touch(), _pass, recover=repair, workdir=tmp_path)
+    if unsupported:
+        assert "os.system" in str(caught.value)
+    else:
+        assert "during recovery breaks recover" in caught.value.report
+        assert "recover failed: LookupError: restarted twice" in caught.value.report
+        assert (caught.value.state_dir / "marker").exists()
+
+
+@pytest.mark.parametrize("label", ["initial", "final", "check", "check_done"])
+def test_recovered_baselines(tmp_path: Path, label: str) -> None:
+    def repair(root: Path) -> None:
+        if label == ("final" if (root / "f").exists() else "initial"):
+            raise RuntimeError("broken baseline")
+        (root / "ready").touch()
+
+    with pytest.raises(InvalidCheckError, match=label):
+        check_crash_safety(
+            lambda root: (root / "f").touch(),
+            lambda root: label != "check" or not (root / "ready").exists(),
+            recover=repair,
+            check_done=lambda root: label != "check_done" or not (root / "ready").exists(),
+            workdir=tmp_path,
+        )
+
+
+def test_fresh_recoveries_and_independent_deduplication(tmp_path: Path) -> None:
+    calls: list[tuple[str, bool, bool]] = []
+    roots: set[Path] = set()
+
+    def repair(root: Path) -> bool:
+        assert root not in roots
+        roots.add(root)
+        calls.append(("recover", (root / "f").exists(), (root / "ready").exists()))
+        (root / "ready").touch()
+        return False
+
+    def check(root: Path) -> None:
+        assert root in roots
+        (root / "ready").unlink()
+        (root / "f").unlink(missing_ok=True)
+
+    def done(root: Path) -> None:
+        assert root in roots and (root / "ready").exists() and (root / "f").exists()
+
+    report = check_crash_safety(
+        lambda root: (root / "f").touch(),
+        check,
+        recover=repair,
+        check_done=done,
+        models=("kill",),
+        workdir=tmp_path,
+        max_states=4,
+    )
+    assert report == Report(1, 2, 1, 2)
+    assert str(report) == (
+        "crash-safe: 2 states of 1 operations checked, and 2 more after a second crash during recovery"
+    )
+    assert calls == [
+        ("recover", False, False),
+        ("recover", True, False),
+        ("recover", True, False),
+        ("recover", False, False),
+        ("recover", True, False),
+        ("recover", True, False),
+        ("recover", False, True),
+        ("recover", True, True),
+        ("recover", True, True),
+    ]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_total_limit_during_second_crashes(tmp_path: Path, fail: bool) -> None:
+    seen = []
+
+    def repair(root: Path) -> None:
+        if (root / "marker").exists():
+            seen.append((root / "f").exists())
+            if fail:
+                raise RuntimeError("found within limit")
+        (root / "marker").touch()
+
+    with pytest.raises(CrashSafetyError if fail else StateLimitError):
+        check_crash_safety(
+            lambda root: (root / "f").touch(),
+            _pass,
+            recover=repair,
+            max_states=3,
+            models=("kill",),
+            workdir=tmp_path,
+        )
+    assert seen == [False]
+
+
+def test_incomplete_recovery_enumeration_never_passes(tmp_path: Path) -> None:
+    def repair(root: Path) -> None:
+        with (root / "f").open("r+b", buffering=0) as stream:
+            for _ in range(50):
+                stream.write(b"x")
+                stream.seek(0)
+
+    with pytest.raises(StateLimitError):
+        check_crash_safety(
+            lambda root: _sync(root / "f"),
+            _pass,
+            setup=lambda root: (root / "f").write_bytes(b"x"),
+            recover=repair,
+            max_states=1,
+            models=("kill",),
+            workdir=tmp_path,
+        )
+
+
+def test_random_names_and_nested_recovery(tmp_path: Path) -> None:
+    def save(root: Path) -> None:
+        (root / "deleted").touch()
+        (root / "deleted").unlink()
+        (root / "dir").mkdir()
+        (root / "dir" / "f").write_bytes(b"value")
+
+    def repair(root: Path) -> None:
+        target = root / "dir" / "f"
+        if not target.exists() or target.read_bytes() != b"value":
+            return
+        sub = target.parent / "nested"
+        sub.mkdir(exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=sub, delete=False) as stream:
+            stream.write(target.read_bytes())
+        Path(stream.name).replace(sub / "copy")
+        _sync(target)
+        target.replace(sub / "moved")
+
+    def check(root: Path) -> None:
+        sub = root / "dir" / "nested"
+        if (sub / "moved").exists():
+            assert (sub / "copy").read_bytes() == (sub / "moved").read_bytes() == b"value"
+
+    result = check_crash_safety(save, check, recover=repair, models=("kill",), workdir=tmp_path)
+    assert result.recovery_states == 5
+
+
+def test_report_without_recovery_matches_legacy_bytes() -> None:
+    state = CrashState("power", 2, True, {"f": b""}, {2: "lost"})
+    assert failure_report(SAVE, state, Path("kept"), AssertionError("bad"), True) == (
+        "a power loss after step 2 of 2 breaks the check_done\n\n"
+        "   1  truncate f to 0 bytes\n"
+        "   2  write   f  3 bytes at 0                     LOST: not synced before the crash\n"
+        " >>> power loss\n\nfiles after the restart:\n"
+        "   f  0 bytes (before: 3 bytes)\n\n"
+        "check_done failed: AssertionError: bad\nstate kept in: kept"
+    )
+
+
+def test_no_op_recovery_does_not_add_states(tmp_path: Path) -> None:
+    def save(root: Path) -> None:
+        (root / "f").write_bytes(b"new")
+
+    plain = check_crash_safety(save, _pass, workdir=tmp_path)
+    recovered = check_crash_safety(
+        save, _pass, recover=lambda root: False, max_states=plain.states, workdir=tmp_path
+    )
+    assert plain == recovered and recovered.recovery_states == 0
+
+
+def test_untracked_changes_in_second_recovery(tmp_path: Path) -> None:
+    bypass = os.write
+
+    def recover(root: Path) -> None:
+        marker = root / "marker"
+        if marker.exists():
+            with marker.open("r+b") as stream:
+                bypass(stream.fileno(), b"untracked")
+        else:
+            marker.touch()
+
+    with pytest.raises(UntrackedIOError, match="marker"):
+        check_crash_safety(lambda root: (root / "f").touch(), _pass, recover=recover, workdir=tmp_path)
+
+
+def test_recovery_worker_must_finish(tmp_path: Path) -> None:
+    stop = threading.Event()
+    worker = threading.Thread(name="recovery-worker", target=stop.wait)
+
+    def recover(root: Path) -> None:
+        worker.start()
+
+    try:
+        with pytest.raises(UnsupportedOperationError, match="recovery-worker"):
+            check_crash_safety(lambda root: (root / "f").touch(), _pass, recover=recover, workdir=tmp_path)
+    finally:
+        stop.set()
+        if worker.ident is not None:
+            worker.join()
+
+
+def test_recovery_threads_in_success_report(tmp_path: Path) -> None:
+    def recover(root: Path) -> None:
+        (root / "marker").touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit((root / "worker").touch).result()
+
+    result = check_crash_safety(
+        lambda root: (root / "f").touch(), _pass, recover=recover, models=("kill",), workdir=tmp_path
+    )
+    assert result.threads == 2
+    assert str(result).endswith("4 more after a second crash during recovery (observed order of 2 threads)")
+
+
+def test_generator_recovery_is_inconclusive(tmp_path: Path) -> None:
+    def recover(root: Path) -> Iterator[Path]:
+        yield root
+
+    with pytest.raises(InconclusiveError, match="recover returned an awaitable or generator"):
+        check_crash_safety(lambda root: (root / "f").touch(), _pass, recover=recover, workdir=tmp_path)

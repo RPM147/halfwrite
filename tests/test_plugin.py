@@ -27,6 +27,15 @@ def test_fixture_in_pytest(pytester: pytest.Pytester) -> None:
             assert report.states == 3
             assert not list(tmp_path.iterdir())
 
+        def test_recover(crash_safety):
+            def repair(root):
+                if (root / "ready").exists():
+                    pytest.fail("cannot replay twice")
+                (root / "ready").touch()
+
+            crash_safety(run, lambda root: (root / "ready").exists(), setup=setup,
+                         recover=repair, models=("kill",))
+
         def test_skip(crash_safety, tmp_path):
             def check(root):
                 if not (root / "f").read_bytes():
@@ -60,8 +69,9 @@ def test_fixture_in_pytest(pytester: pytest.Pytester) -> None:
         """
     )
     result = pytester.runpytest_subprocess("-q", "--tb=long")
-    result.assert_outcomes(passed=3, skipped=1, failed=2)
+    result.assert_outcomes(passed=3, skipped=1, failed=3)
     output = result.stdout.str()
     assert "unexpected empty file" in output and "not durable" in output
     assert "process kill after step" in output and "power loss after step" in output
+    assert "during recovery breaks recover" in output and "cannot replay twice" in output
     assert "_runner.py" not in output and "_plugin.py:" not in output

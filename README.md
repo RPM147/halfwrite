@@ -58,13 +58,51 @@ The `crash_safety` fixture and `halfwrite.check_crash_safety` take the same argu
 | `run(root)` | The code under test. Runs once. |
 | `check(root)` | Must hold after a crash at **any** moment. Typically: the old or the new data can be read. Fails by raising an exception or returning `False`. |
 | `setup(root)` | Optional. Creates the files that exist, safely on disk, before `run`. |
+| `recover(root)` | Optional. What your application does when it starts again after a crash, such as replaying a journal. Runs before every check, and is crashed too. See below. |
 | `check_done(root)` | Optional. Must also hold for a crash **after** `run` returned. Typically: the new data is there. |
 | `models` | `("kill", "power")` by default. `kill`: the process dies. `power`: the machine dies, and unsynced data may be lost, torn or zeroed. |
 | `max_states` | Limit on the number of distinct states, 2000 by default. |
 
-`check` may repair files, as your application does at startup: call your real loading code there.
+`check` may change files: call your real loading code there. If that code repairs something, pass it as `recover` instead, so that the repair is tested as well.
 
 The functions must be ordinary functions. For async code, call `asyncio.run(...)` inside them. An `async def` or a generator is `InconclusiveError`, because its body would never run.
+
+### Crashes during recovery
+
+Code that uses a journal, or that finishes a half-done save at startup, can be interrupted a second time. Pass that code as `recover`:
+
+```python
+def test_recovery_survives_a_crash(crash_safety):
+    crash_safety(
+        setup=lambda root: store.save(root, "old"),
+        run=lambda root: store.save(root, "new"),
+        recover=lambda root: store.recover(root),
+        check=lambda root: store.load(root) in ("old", "new"),
+    )
+```
+
+halfwrite runs `recover` on every state that a crash of `run` can leave, and then `check`. After that it crashes `recover` at every step, runs it again on what is left, and checks again. This finds repairs that are not repeatable, that delete the journal too early, or that forget to sync:
+
+```
+a power loss during recovery breaks the check
+
+   1  create  wal.tmp
+   2  write   wal.tmp  100 bytes at 0
+   3  fsync   wal.tmp
+   4  rename  wal.tmp -> wal
+ >>> power loss
+recover starts
+   5  create  data.tmp
+   6  write   data.tmp  100 bytes at 0            LOST: not synced before the crash
+   7  rename  data.tmp -> data
+   8  unlink  wal
+ >>> power loss
+
+files after the second restart:
+   data  0 bytes (before: 3 bytes)
+```
+
+`recover` must work without a crash too, because every application start calls it. If it raises an exception, the state counts as broken. Two crashes are tested, not three.
 
 ### Three results, not two
 

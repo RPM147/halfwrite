@@ -6,7 +6,7 @@ from itertools import product
 import pytest
 
 from halfwrite import UntrackedIOError
-from halfwrite._model import CrashState, apply_ops, enumerate_states
+from halfwrite._model import CrashState, apply_ops, enumerate_states, kill_sources
 from halfwrite._ops import (
     Link,
     Op,
@@ -333,3 +333,110 @@ def test_metadata_and_end_before_early_holes() -> None:
     assert {"g": b"ab" * 9 + b"a"} in trees
     assert {"g": b"ab" * 10 + b"x"} in trees
     assert trees.index({"g": b""}) < trees.index({"g": b"ab" * 9 + b"a"})
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_done_from_ignores_only_lost_recovery_metadata(durable: bool) -> None:
+    rec = Recording({}, {0: {}}, (Link(0, "run", 1, False), Link(0, "recover", 2, False)))
+    result = enumerate_states(
+        rec, models=("power",), max_states=10, metadata_durable_at_end=durable, first=1, done_from=1
+    )
+    assert result.complete
+    assert [s.tree for s in result.states] == [{"run": b""}, {"run": b"", "recover": b""}, {}]
+    assert [s.done for s in result.states] == [True, True, not durable]
+    assert result.states[-1].lost == {1: "lost"}
+
+    # Make the loss of the recovery rename uniquely observable at step 3.
+    rec = _file(Link(0, "run", 2, False), Rename(0, "run", 0, "recover"), Write(1, 0, b"x"))
+    result = enumerate_states(
+        rec, models=("power",), max_states=20, metadata_durable_at_end=durable, first=1, done_from=1
+    )
+    assert result.complete
+    lost_recovery = next(s for s in result.states if s.tree == {"run": b"", "f": b"x"})
+    assert lost_recovery.done_witness == CrashState("power", 3, True, lost_recovery.tree, {2: "lost"})
+    lost_both = next(s for s in result.states if s.tree == {"f": b"x"})
+    assert lost_both.lost == {1: "lost", 2: "lost"} and lost_both.done != durable
+    all_done = enumerate_states(
+        rec, models=("power",), max_states=20, metadata_durable_at_end=durable, done_from=0
+    )
+    assert all_done.complete and all(s.done for s in all_done.states)
+
+
+def test_first_skips_budget_but_keeps_pending_data() -> None:
+    rec = _file(*([SyncFile(1)] * 300), Write(1, 0, b"ab"), Write(1, 0, b"ab"), SyncFile(1))
+    result = enumerate_states(
+        rec, models=("power",), max_states=4, metadata_durable_at_end=True, first=302, done_from=302
+    )
+    assert result.complete
+    assert {s.tree["f"] for s in result.states} == {b"", b"ab", b"\0\0", b"a"}
+    assert all(s.crash_after == 302 and s.done for s in result.states)
+    assert next(s for s in result.states if s.tree["f"] == b"a").lost == {
+        301: "torn at 1 of 2 bytes",
+        302: "lost",
+    }
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_legacy_enumeration_matches_done_from_n(durable: bool) -> None:
+    rec = _file(Write(1, 0, b"ab"), Rename(0, "f", 0, "g"))
+    for limit in (3, 100):
+        for track in (False, True):
+            args = dict(models=("kill", "power"), max_states=limit, metadata_durable_at_end=durable)
+            assert enumerate_states(rec, **args, track_done=track) == enumerate_states(
+                rec, **args, done_from=len(rec.ops) if track else None
+            )
+    result = enumerate_states(rec, models=("kill", "power"), max_states=100, metadata_durable_at_end=durable)
+    assert result.states == [
+        CrashState("kill", 0, False, {"f": b""}, {}),
+        CrashState("kill", 1, False, {"f": b"ab"}, {}),
+        CrashState("kill", 2, False, {"g": b"ab"}, {}),
+        CrashState("power", 1, False, {"f": b"\0\0"}, {1: "size only"}),
+        CrashState("power", 1, False, {"f": b"a"}, {1: "torn at 1 of 2 bytes"}),
+        CrashState("power", 2, False, {"g": b""}, {1: "lost"}),
+        CrashState("power", 2, False, {"g": b"\0\0"}, {1: "size only"}),
+        CrashState("power", 2, False, {"g": b"a"}, {1: "torn at 1 of 2 bytes"}),
+    ]
+
+
+def test_join_maps_nodes_and_reserves_detached_ids() -> None:
+    run = Recording({7: b"old", 9: b"gone"}, {0: {"gone": 9, "dir": 5}, 5: {"f": 7}}, (Unlink(0, "gone"),))
+    recovery = Recording(
+        {2: b"old"},
+        {0: {"dir": 1}, 1: {"f": 2}},
+        (
+            Link(1, "sub", 3, True),
+            Link(3, "tmp", 4, False),
+            Write(4, 0, b"x"),
+            SyncFile(4),
+            Rename(3, "tmp", 1, "f"),
+            SyncDir(1),
+            Unlink(1, "sub"),
+            SyncAll(),
+        ),
+    )
+    recordings = {
+        frozenset(apply_ops(run, 0).items()): replace(run, ops=()),
+        frozenset(apply_ops(run, 1).items()): recovery,
+    }
+    (_, first), (source, joined) = kill_sources(run, recordings)
+    assert not first.ops and source.done
+    assert joined.ops == (
+        *run.ops,
+        Link(5, "sub", 10, True),
+        Link(10, "tmp", 11, False),
+        Write(11, 0, b"x"),
+        SyncFile(11),
+        Rename(10, "tmp", 5, "f"),
+        SyncDir(5),
+        Unlink(5, "sub"),
+        SyncAll(),
+    )
+    assert apply_ops(joined, len(joined.ops)) == {"dir": None, "dir/f": b"x"}
+
+
+@pytest.mark.parametrize(
+    "tree", [Recording({2: b"x"}, {0: {"f": 2}}, ()), Recording({}, {0: {"f": 2}, 2: {}}, ())]
+)
+def test_join_requires_identical_trees(tree: Recording) -> None:
+    with pytest.raises(UntrackedIOError, match="different tree"):
+        list(kill_sources(_file(), {frozenset({("f", b"")}): tree}))

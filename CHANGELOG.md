@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- New argument `recover`: what your application does when it starts again. It runs before every check, and is itself tested with a second crash during or after it.
+- The report shows both crashes in one timeline.
+
 ## 0.3.0
 
 - Files may be saved from worker threads: `threading.Thread`, `ThreadPoolExecutor`, `asyncio.to_thread`. The observed order of operations is tested. Threads that are still alive when `run` returns make the result inconclusive.

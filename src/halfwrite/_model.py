@@ -147,6 +147,46 @@ def apply_ops(recording: Recording, k: int) -> Tree:
     return disk.tree()
 
 
+TreeKey = frozenset[tuple[str, bytes | None]]
+
+
+def _remap(disk: _Disk, recovery: Recording) -> Iterator[Op]:
+    paths = _paths(disk.dirs)
+    nodes = {ROOT: ROOT}
+    nodes.update({node: paths[path] for path, node in _paths(recovery.dirs).items()})
+    # Even invisible nodes can reappear if metadata is lost.
+    highest = max(max(disk.dirs), max(disk.files, default=ROOT))
+    for op in recovery.ops:
+        if isinstance(op, Link):
+            highest += 1
+            nodes[op.node] = highest
+            yield replace(op, node=highest, parent=nodes[op.parent])
+        elif isinstance(op, Unlink):
+            yield replace(op, parent=nodes[op.parent])
+        elif isinstance(op, Rename):
+            yield replace(op, src_parent=nodes[op.src_parent], dst_parent=nodes[op.dst_parent])
+        elif isinstance(op, SyncAll):
+            yield op
+        else:
+            yield replace(op, node=nodes[op.node])
+
+
+def kill_sources(
+    run: Recording, recoveries: Mapping[TreeKey, Recording]
+) -> Iterator[tuple[CrashState, Recording]]:
+    disk = _Disk(run)
+    for k in range(len(run.ops) + 1):
+        if k:
+            disk.step(k, run.ops[k - 1])
+        tree = disk.tree()
+        recovery = recoveries.get(frozenset(tree.items()))
+        if recovery is None or tree != apply_ops(recovery, 0):
+            raise UntrackedIOError("recover started on a different tree from the run prefix")
+        prefix = CrashState("kill", k, k == len(run.ops), tree, {})
+        ops = run.ops[:k] + tuple(_remap(disk, recovery))
+        yield prefix, replace(run, ops=ops, threads=max(run.threads, recovery.threads))
+
+
 @dataclass(frozen=True)
 class _Variant:
     # Describe losses compactly until the combination is actually visited.
@@ -270,11 +310,15 @@ def _combinations(
                     del selected[nodes[parent]]
 
 
+def _done(k: int, done_from: int | None, durable: bool, metadata: Mapping[int, str]) -> bool:
+    return done_from is not None and k >= done_from and (not durable or all(i > done_from for i in metadata))
+
+
 def _extremes(
-    disk: _Disk, sizes: dict[int, bytes], k: int, done: bool, durable: bool
+    disk: _Disk, sizes: dict[int, bytes], k: int, done_from: int | None, durable: bool
 ) -> Iterator[CrashState]:
     for paths, metadata in disk.layouts():
-        eligible = done and (not durable or not metadata)
+        eligible = _done(k, done_from, durable, metadata)
         pending = {path: node for path, node in paths.items() if node in disk.pending}
         tree = {path: disk.files.get(node) for path, node in paths.items()}
         if not pending:
@@ -298,9 +342,11 @@ def _extremes(
                 yield CrashState("power", k, eligible, outcome, lost)
 
 
-def _power(disk: _Disk, k: int, done: bool, durable: bool, limit: int, single: bool) -> Iterator[CrashState]:
+def _power(
+    disk: _Disk, k: int, done_from: int | None, durable: bool, limit: int, single: bool
+) -> Iterator[CrashState]:
     for paths, metadata in disk.layouts():
-        eligible = done and (not durable or not metadata)
+        eligible = _done(k, done_from, durable, metadata)
         tree = {path: disk.files.get(node) for path, node in paths.items()}
         if single and metadata:
             yield CrashState("power", k, eligible, tree, metadata.copy())
@@ -343,18 +389,32 @@ def enumerate_states(
     models: Sequence[str],
     max_states: int,
     metadata_durable_at_end: bool,
-    track_done: bool,
+    first: int = 0,
+    done_from: int | None = None,
+    track_done: bool = False,
 ) -> Enumeration:
+    """Replay the prefix before first without charging it to the state budget.
+
+    done_from marks the return from run. Metadata after that step belongs
+    to recovery, so losing it cannot disqualify a post-return witness.
+    """
     validate(models, max_states)
+    n = len(recording.ops)
+    if not 0 <= first <= n:
+        raise ValueError("invalid first crash point")
+    if track_done:  # Compatibility with the original post-return enumeration.
+        done_from = n
 
     def lossless() -> Iterator[CrashState]:
         # Both models allow the lossless trace. Reserve space for it first.
         model = "kill" if "kill" in models else "power"
         disk = _Disk(recording)
-        yield CrashState(model, 0, track_done and n == 0, disk.tree(), {})
+        if first == 0:
+            yield CrashState(model, 0, done_from == 0, disk.tree(), {})
         for k, op in enumerate(recording.ops, 1):
             disk.step(k, op)
-            yield CrashState(model, k, track_done and k == n, disk.tree(), {})
+            if k >= first:
+                yield CrashState(model, k, done_from is not None and k >= done_from, disk.tree(), {})
 
     def power(phase: Literal["extremes", "single", "full"]) -> Iterator[CrashState]:
         # Visit publication points first without keeping a disk snapshot for every k.
@@ -369,21 +429,26 @@ def enumerate_states(
                         sizes[op.node] = size.ljust(op.offset + len(op.data), b"\0")
                     else:
                         sizes[op.node] = _apply(size, op)
-                if (k == n or isinstance(op, Link | Unlink | Rename)) != priority:
+                if k < first or (k == n or isinstance(op, Link | Unlink | Rename)) != priority:
                     continue
                 # Repeating an identical write/truncate cannot add outcomes here.
                 # Still retain it in pending: losing a later suffix must count it.
-                if k < n and k > 1 and isinstance(op, Write | Truncate) and op == recording.ops[k - 2]:
+                if (
+                    max(first, 1) < k < n
+                    and k != done_from
+                    and isinstance(op, Write | Truncate)
+                    and op == recording.ops[k - 2]
+                ):
                     continue
-                done = track_done and k == n
                 if phase == "extremes":
-                    yield from _extremes(disk, sizes, k, done, metadata_durable_at_end)
+                    yield from _extremes(disk, sizes, k, done_from, metadata_durable_at_end)
                 else:
-                    yield from _power(disk, k, done, metadata_durable_at_end, max_states, phase == "single")
+                    yield from _power(
+                        disk, k, done_from, metadata_durable_at_end, max_states, phase == "single"
+                    )
 
     # The earliest simple explanation may predate the return from run.
-    n = len(recording.ops)
-    found: dict[frozenset[tuple[str, bytes | None]], tuple[CrashState, CrashState | None]] = {}
+    found: dict[TreeKey, tuple[CrashState, CrashState | None]] = {}
     budget = 50 * max_states
 
     def visit(candidates: Iterator[CrashState], *, previews: bool = False) -> bool:

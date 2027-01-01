@@ -54,11 +54,26 @@ Data and metadata are not ordered relative to each other. That is why a rename c
 
 The states with k = N are also the states of a crash *after* `run` returned. `check_done` runs on them. Python offers no way to sync a directory on Windows, so there the metadata outcome for the `check_done` states contains all metadata operations. The other states still include lost metadata at k = N, without `check_done`.
 
+## Recovery: a second crash
+
+If `recover(root)` is given, every state is judged by running `recover` in it and then the check, `check_done` in a fresh copy with its own `recover`. An exception from `recover` breaks the state.
+
+`recover` is recorded like `run`, and the states after one more crash are judged in the same way. Here `recover` runs again and is not crashed a third time. What is durable when `recover` starts depends on the first crash:
+
+- **After a power loss** the restart state is what is on the disk, so all of it is durable. This includes the states in which the power loss destroyed nothing. The second crash follows the rules above with that state as the initial one and the operations of `recover`.
+- **After a process kill at k** the operations 1..k are still in the memory of the operating system. The second crash follows the rules above for the sequence "operations 1..k of `run`, then the operations of `recover`", with crash points from k on. A power loss can now destroy data that `run` never synced, although `recover` has read it.
+
+`models` applies to both crashes.
+
+`check_done` also runs on the states after the second crash if the first crash came after `run` returned and the first state is one of those for which `check_done` runs. On Windows, metadata operations of `run` count as durable there as described above; those of `recover` may be lost.
+
+`recover` is recorded once for each distinct state. If it behaves differently each time, only the observed behaviour is tested.
+
 ## Distinct states
 
 Two states are the same if the directory trees reachable from `root` are equal: same paths, same kinds, same contents. Each distinct state is checked once, reported with the fewest lost operations that produce it, then the earliest crash point.
 
-If there are more distinct states than `max_states` and none of those examined fails, the result is *inconclusive*, never a pass. To make the examined ones count, the states without losses come first, then those in which all pending operations of every file, or of one file, are lost or persisted as size only, then all others. A failure found in this case is the first one in that order, not necessarily the simplest one.
+`max_states` covers the states after both crashes together. If there are more distinct states than `max_states` and none of those examined fails, the result is *inconclusive*, never a pass. To make the examined ones count, the states without losses come first, then those in which all pending operations of every file, or of one file, are lost or persisted as size only, then all others. A failure found in this case is the first one in that order, not necessarily the simplest one.
 
 ## What the model does not cover
 
@@ -67,4 +82,4 @@ If there are more distinct states than `max_states` and none of those examined f
 - **Other thread interleavings** than the one observed.
 - Permissions, timestamps and extended attributes.
 - Filesystems without metadata ordering, such as FAT and ext2.
-- A second crash during recovery.
+- A third crash, while recovering from the second.

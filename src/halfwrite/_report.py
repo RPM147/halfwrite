@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from ._model import CrashState, apply_ops
@@ -39,13 +41,13 @@ def _describe(op: Op) -> str:
     return "sync all"
 
 
-def _hint(recording: Recording, state: CrashState, initial: Tree, done_check: bool) -> str:
+def _hint(recording: Recording, state: CrashState, initial: Tree, done_check: bool, first: int = 0) -> str:
     ops = recording.ops[: state.crash_after]
-    if state.model == "kill" and ops:
+    if state.model == "kill" and len(ops) > first:
         last = ops[-1]
         if isinstance(last, Truncate) and last.size == 0 and initial.get(last.path):
             return "write to a temp file and use os.replace instead of truncating in place"
-    if done_check and any(isinstance(ops[i - 1], Link | Unlink | Rename) for i in state.lost):
+    if done_check and any(i > first and isinstance(ops[i - 1], Link | Unlink | Rename) for i in state.lost):
         return "sync the directory after changing its entries"
 
     # Match the renamed node, since the same path may have been reused.
@@ -65,7 +67,7 @@ def _hint(recording: Recording, state: CrashState, initial: Tree, done_check: bo
             if op.replaced:
                 del dirs[op.dst_parent][op.replaced]
             dirs[op.dst_parent][op.dst_name] = node
-            if i not in state.lost and node in writes:
+            if i > first and i not in state.lost and node in writes:
                 return f"sync {op.path or op.src_name} (flush, then os.fsync) before renaming it"
     return ""
 
@@ -90,24 +92,27 @@ def _files(tree: Tree, initial: Tree) -> list[str]:
     return lines or ["   (empty)"]
 
 
-def failure_report(
-    recording: Recording, state: CrashState, directory: Path, error: Exception, done_check: bool
-) -> str:
-    k, n = state.crash_after, len(recording.ops)
-    event = "power loss" if state.model == "power" else "process kill"
-    name = "check_done" if done_check else "check"
-    lines = [f"a {event} after step {k} of {n} breaks the {name}", ""]
-    if recording.threads > 1:
-        lines.insert(1, f"operations of {recording.threads} threads, in the observed order")
-    relevant = sorted(state.lost)
-    show = set(range(k - 4, k + 3)) | {1, 2}
+@dataclass(frozen=True)
+class Restart:
+    run: Recording
+    source: CrashState
+
+
+def _event(state: CrashState) -> str:
+    return "power loss" if state.model == "power" else "process kill"
+
+
+def _steps(ops: tuple[Op, ...], k: int, lost: Mapping[int, str], event: str, offset: int = 0) -> list[str]:
+    lines: list[str] = []
+    relevant = sorted(i for i in lost if offset < i <= k)
+    show = set(range(k - 4, k + 3)) | {offset + 1, offset + 2}
     for i in relevant[:4] + relevant[-4:]:
         show.update((i - 1, i, i + 1))
-    if not k:
+    if k == offset:
         lines.append(f" >>> {event}")
     omitted = False
-    for i, op in enumerate(recording.ops, 1):
-        if n > 18 and i not in show:
+    for i, op in enumerate(ops, offset + 1):
+        if len(ops) > 18 and i not in show:
             if not omitted:
                 lines.append("      ... (not executed)" if i > k else "      ...")
             omitted = True
@@ -116,8 +121,8 @@ def failure_report(
         line = f"{i:4}  {plain(_describe(op))}"
         if i > k:
             line += "  (not executed)"
-        elif i in state.lost:
-            reason = state.lost[i]
+        elif i in lost:
+            reason = lost[i]
             if reason == "lost":
                 reason = "not synced before the crash"
             line = f"{line:<48}  LOST: {reason}"
@@ -125,11 +130,67 @@ def failure_report(
         if i == k:
             lines.append(f" >>> {event}")
 
-    initial = apply_ops(recording, 0)
-    lines.extend(["", "files after the restart:", *_files(state.tree, initial), ""])
-    lines.append(f"{name} failed: {describe_error(error)}")
-    hint = _hint(recording, state, initial, done_check)
+    return lines
+
+
+def _timeline(restart: Restart, recording: Recording, state: CrashState, done_check: bool) -> list[str]:
+    later: Mapping[int, str]
+    source = restart.source
+    if source.model == "power":
+        witness = source.done_witness if done_check and source.done_witness else source
+        split = witness.crash_after
+        lost = witness.lost
+        event = "power loss"
+        recovery = recording.ops
+        k = split + state.crash_after
+        later = {i + split: reason for i, reason in state.lost.items()}
+    else:
+        split = source.crash_after
+        lost = state.lost
+        event = f"process kill after step {split} of {len(restart.run.ops)}"
+        recovery = recording.ops[split:]
+        k = state.crash_after
+        later = state.lost
+    lines = _steps(restart.run.ops[:split], split, lost, event)
+    lines.append("recover starts")
+    lines.extend(_steps(recovery, k, later, _event(state), split))
+    return lines
+
+
+def failure_report(
+    recording: Recording,
+    state: CrashState,
+    directory: Path,
+    error: Exception,
+    done_check: bool,
+    *,
+    recovered: bool = False,
+    recover_failed: bool = False,
+    restart: Restart | None = None,
+) -> str:
+    name = "check_done" if done_check else "check"
+    target = "recover" if recover_failed else f"the {name}"
+    when = "during recovery" if restart else f"after step {state.crash_after} of {len(recording.ops)}"
+    lines = [f"a {_event(state)} {when} breaks {target}", ""]
+    threads = max(recording.threads, restart.run.threads) if restart else recording.threads
+    if threads > 1:
+        lines.insert(1, f"operations of {threads} threads, in the observed order")
+    if restart:
+        lines.extend(_timeline(restart, recording, state, done_check))
+    else:
+        lines.extend(_steps(recording.ops, state.crash_after, state.lost, _event(state)))
+
+    initial = apply_ops(restart.run if restart else recording, 0)
+    label = "second restart" if restart else "restart"
+    lines.extend(["", f"files after the {label}:", *_files(state.tree, initial), ""])
+    failure = "recover failed" if recover_failed else f"{name} failed"
+    if recovered and not recover_failed:
+        failure += " after recover"
+    lines.append(f"{failure}: {describe_error(error)}")
+    first = restart.source.crash_after if restart and restart.source.model == "kill" else 0
+    hint = _hint(recording, state, restart.source.tree if restart else initial, done_check, first)
     if hint:
-        lines.append(f"hint: {plain(hint)}")
+        phase = " (in recover)" if restart else ""
+        lines.append(f"hint: {plain(hint)}{phase}")
     lines.append(f"state kept in: {plain(str(directory))}")
     return "\n".join(lines)
