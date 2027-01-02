@@ -161,27 +161,36 @@ def _spelling(path: Path) -> Path:
 
 
 def _missing_path(path: Path) -> Path:
-    # POSIX realpath walks the parents before substituting a dangling target.
-    # ntpath can instead return the target under the caller's still-aliased
-    # parent. Resolve again until even the spelling of that parent is stable.
     if os.name != "nt":
         return Path(os.path.realpath(path))
-    current = str(path)
-    seen: set[str] = set()
-    while current not in seen and len(seen) < 64:
-        seen.add(current)
-        resolved = os.path.realpath(current)
-        if resolved == current:
-            # Non-strict realpath can swallow a readlink error and leave the
-            # link itself in place. Its name says nothing about the target.
+
+    # Let Windows resolve the longest existing prefix. Non-strict ntpath
+    # can substitute a dangling target before resolving its parent aliases.
+    path = Path(os.path.abspath(path))
+    for _ in range(64):
+        existing = path
+        while True:
             try:
-                info = os.lstat(resolved)
+                info = os.lstat(existing)
+                break
             except FileNotFoundError:
-                return Path(resolved)
-            if reparse(info) or stat.S_ISLNK(info.st_mode):
-                raise OSError(f"unresolved link at {resolved}")
-            return Path(resolved)
-        current = resolved
+                if existing.parent == existing:
+                    return path  # No existing prefix, e.g. an unknown drive.
+                existing = existing.parent
+
+        tail = path.relative_to(existing)
+        try:
+            return Path(os.path.realpath(existing, strict=True)) / tail
+        except FileNotFoundError:
+            if not stat.S_ISLNK(info.st_mode):
+                raise OSError(f"cannot resolve existing entry {existing}") from None
+
+        target = Path(os.readlink(existing))
+        # Lexical '..' can disagree with NTFS traversal through junctions.
+        if ".." in target.parts or (target.drive and not target.root):
+            raise OSError(f"ambiguous symlink target {target} at {existing}")
+        parent = Path(os.path.realpath(existing.parent, strict=True))
+        path = parent / target / tail
     raise OSError(f"path resolution did not converge for {path}")
 
 

@@ -1108,6 +1108,30 @@ def symlinks(tmp_path: Path) -> None:
     probe.unlink()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows dangling links")
+def test_dangling_link_parent_traversal_before_replace(tmp_path: Path, symlinks: None) -> None:
+    def setup(root: Path) -> None:
+        directory = root.parent / "outside/sub"
+        directory.mkdir(parents=True)
+        (root.parent / "alias").symlink_to(directory, target_is_directory=True)
+        (directory / "link").symlink_to(Path("..") / ".." / root.name / "target")
+
+    def run(root: Path) -> None:
+        (root.parent / "alias/link").write_bytes(b"CORRUPT")
+        assert (root / "target").read_bytes() == b"CORRUPT"
+        tmp = root / "tmp"
+        tmp.write_bytes(b"ok")
+        _sync(tmp)
+        tmp.replace(root / "target")
+
+    def check(root: Path) -> bool:
+        target = root / "target"
+        return not target.exists() or target.read_bytes() != b"CORRUPT"
+
+    with pytest.raises(InconclusiveError, match="cannot resolve.*link"):
+        check_crash_safety(run, check, setup=setup, workdir=tmp_path)
+
+
 @pytest.mark.parametrize(
     "via",
     [

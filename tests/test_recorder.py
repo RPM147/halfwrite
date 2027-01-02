@@ -657,11 +657,22 @@ def test_unsupported_targets(tmp_path: Path, symlinks: None, setup: bool, target
 
 
 def test_failed_empty_symlink(tmp_path: Path, symlinks: None) -> None:
-    def run(root: Path) -> None:
-        with pytest.raises(OSError):
-            os.symlink("", root / "x")
+    created = False
 
-    assert not record(tmp_path, run).ops
+    def run(root: Path) -> None:
+        nonlocal created
+        try:
+            os.symlink("", root / "x")
+        except OSError:
+            return
+        created = True  # macOS can create a link with an empty target.
+
+    try:
+        result = record(tmp_path, run)
+    except UnsupportedOperationError as exc:
+        assert created and "os.symlink:" in str(exc) and "relative" in str(exc)
+    else:
+        assert not created and not result.ops
 
 
 def test_missing_symlink_source(tmp_path: Path) -> None:
@@ -898,42 +909,75 @@ def test_windows_crt_and_case(tmp_path: Path) -> None:
 
 
 @_windows
-def test_missing_path_resolution_stuck_on_link(
+def test_outside_write_via_alias_is_not_a_lost_path(tmp_path: Path, symlinks: None) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    (outside / "work").mkdir(parents=True)
+    directory = outside / "sub/child"
+    directory.mkdir(parents=True)
+    alias = tmp_path / "branch/alias"
+    alias.parent.mkdir()
+    alias.symlink_to(directory, target_is_directory=True)
+    (directory / "link").symlink_to(r"..\..\work\target")
+
+    with pytest.raises(UnsupportedOperationError, match="cannot resolve.*link") as caught:
+        record(root, lambda _: (alias / "link").write_bytes(b"outside"))
+    assert "lost path" not in str(caught.value)
+    assert (outside / "work/target").read_bytes() == b"outside"
+    assert not list(root.iterdir())
+
+
+@_windows
+def test_unreadable_dangling_ancestor(
     tmp_path: Path, symlinks: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "inside"
     root.mkdir()
     alias = tmp_path / "alias"
-    alias.symlink_to(Path("inside") / "missing")
-    original = os.path.realpath
+    alias.symlink_to("missing", target_is_directory=True)
+    original = os.readlink
 
-    def stuck(path: Path, *, strict: bool = False) -> str:
-        if not strict and Path(path) == alias:
-            return str(alias)  # ntpath suppresses readlink errors in non-strict mode
-        return original(path, strict=strict)
+    def unreadable(path: Path) -> str:
+        if Path(path) == alias:
+            raise PermissionError("unreadable ancestor")
+        return original(path)
 
-    monkeypatch.setattr(os.path, "realpath", stuck)
-    with pytest.raises(UnsupportedOperationError, match="cannot resolve.*alias"):
-        record(root, lambda _: sys.audit("open", str(alias), "w", os.O_WRONLY))
+    monkeypatch.setattr(os, "readlink", unreadable)
+    # A bypass reports only the attempt. Its success cannot be observed.
+    with pytest.raises(UnsupportedOperationError, match="cannot resolve.*unreadable ancestor"):
+        record(root, lambda _: sys.audit("open", str(alias / "sub/file"), "w", os.O_WRONLY))
 
 
 @_windows
-def test_missing_path_resolution_cycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dangling_junction_ancestor(tmp_path: Path) -> None:
+    import _winapi
+
     root = tmp_path / "inside"
     root.mkdir()
-    first, second = tmp_path / "alias1", tmp_path / "alias2"
-    original = os.path.realpath
+    directory, junction = tmp_path / "dir", tmp_path / "junction"
+    directory.mkdir()
+    _winapi.CreateJunction(str(directory), str(junction))
+    directory.rmdir()
+    with pytest.raises(UnsupportedOperationError, match="cannot resolve.*junction"):
+        record(root, lambda _: sys.audit("open", str(junction / "file"), "w", os.O_WRONLY))
 
-    def cycle(path: Path, *, strict: bool = False) -> str:
-        if Path(path) not in (first, second):
-            return original(path, strict=strict)
-        if strict:
-            raise FileNotFoundError(path)
-        return str(second if Path(path) == first else first)
 
-    monkeypatch.setattr(os.path, "realpath", cycle)
-    with pytest.raises(UnsupportedOperationError, match="cannot resolve.*alias1"):
-        record(root, lambda _: sys.audit("open", str(first), "w", os.O_WRONLY))
+@_windows
+@pytest.mark.parametrize("kind", ["absolute", "root-relative", "extended"])
+def test_dangling_link_rooted_target(tmp_path: Path, symlinks: None, kind: str) -> None:
+    root = tmp_path / "inside"
+    root.mkdir()
+    target = root / "target"
+    alias = tmp_path / "alias"
+    name = str(target)
+    if kind == "root-relative":
+        name = name[len(target.drive) :]
+    elif kind == "extended":
+        name = "\\\\?\\" + name
+    alias.symlink_to(name)
+    result = record(root, lambda _: alias.write_bytes(b"new"))
+    assert result.ops == (Link(0, "target", 1, False), Write(1, 0, b"new"))
 
 
 def test_missing_parents_under_link(tmp_path: Path, symlinks: None) -> None:
