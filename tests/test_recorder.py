@@ -268,7 +268,7 @@ def test_failed_unresolved_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     original = _recorder._stored
 
     def fail(path: Path) -> Path:
-        if path in (existing, tmp_path / "missing"):
+        if path.name in ("inaccessible", "missing"):
             raise PermissionError("no access to resolve path")
         return original(path)
 
@@ -687,7 +687,7 @@ def test_unreadable_symlink(tmp_path: Path, symlinks: None, monkeypatch: pytest.
     original = os.readlink
 
     def unreadable(path: Path) -> str:
-        if path != tmp_path / "s":
+        if Path(path).name != "s":
             return original(path)
         raise OSError("cannot read target")
 
@@ -697,7 +697,7 @@ def test_unreadable_symlink(tmp_path: Path, symlinks: None, monkeypatch: pytest.
         record(tmp_path, lambda _: None)
 
     (tmp_path / "s").unlink()
-    monkeypatch.setattr(os, "readlink", lambda p: "" if p == tmp_path / "s" else original(p))
+    monkeypatch.setattr(os, "readlink", lambda p: "" if Path(p).name == "s" else original(p))
     with pytest.raises(UnsupportedOperationError, match="nonempty relative"):
         record(tmp_path, lambda root: (root / "s").symlink_to("absent"))
 
@@ -722,8 +722,13 @@ def test_missing_inode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     file.touch()
     original = Path.lstat
     monkeypatch.setattr(
-        Path, "lstat", lambda p: SimpleNamespace(st_mode=file.stat().st_mode, st_ino=0, st_nlink=2)
-        if p == file else original(p)
+        Path,
+        "lstat",
+        lambda p: (
+            SimpleNamespace(st_mode=file.stat().st_mode, st_ino=0, st_nlink=2)
+            if p.name == file.name
+            else original(p)
+        ),
     )
     with pytest.raises(UnsupportedOperationError, match="inode.*hard link"):
         record(tmp_path, lambda _: None)
@@ -909,6 +914,84 @@ def test_windows_crt_and_case(tmp_path: Path) -> None:
 
 
 @_windows
+@pytest.mark.parametrize("name", ["dir ", "dir..", "dir"])
+@pytest.mark.parametrize("call", ["replace", "rename", "link", "unlink", "mkdir", "rmdir"])
+def test_plain_junction_parent(tmp_path: Path, name: str, call: str) -> None:
+    import _winapi
+
+    root = tmp_path / "work"
+    root.mkdir()
+    (root / "source").touch()
+    if call == "unlink":
+        os.link(root / "source", root / "target")
+    elif call == "rmdir":
+        (root / "target").mkdir()
+
+    # Invoke the operation and its inverse through the plain spelling. An
+    # empty recording would pass the final snapshot check despite the change.
+    junction = tmp_path / name
+    source, target = junction / "source", junction / "target"
+    actions = {
+        "replace": (lambda: os.replace(source, target), lambda: os.replace(target, source)),
+        "rename": (lambda: os.rename(source, target), lambda: os.rename(target, source)),
+        "link": (lambda: os.link(source, target), target.unlink),
+        "unlink": (target.unlink, lambda: os.link(source, target)),
+        "mkdir": (target.mkdir, target.rmdir),
+        "rmdir": (target.rmdir, target.mkdir),
+    }
+
+    def run(folder: Path) -> None:
+        first, undo = actions[call]
+        first()
+        assert (folder / "target").exists() == (call not in ("unlink", "rmdir"))
+        undo()
+
+    entry = Path("\\\\?\\" + str(junction))
+    _winapi.CreateJunction(str(root), str(entry))
+    try:
+        result = record(root, run)
+    finally:
+        entry.rmdir()
+
+    rename = (Rename(0, "source", 0, "target"), Rename(0, "target", 0, "source"))
+    remove = Unlink(0, "target")
+    link = HardLink(0, "target", 1)
+    assert (
+        result.ops
+        == {
+            "replace": rename,
+            "rename": rename,
+            "link": (link, remove),
+            "unlink": (remove, link),
+            "mkdir": (Link(0, "target", 2, True), remove),
+            "rmdir": (remove, Link(0, "target", 3, True)),
+        }[call]
+    )
+
+
+@_windows
+@pytest.mark.parametrize("name", ["real ", "real.."])
+def test_resolved_parent_cannot_be_trimmed(tmp_path: Path, symlinks: None, name: str) -> None:
+    real = Path("\\\\?\\" + str(tmp_path)) / name
+    (tmp_path / "real").mkdir()
+    real.mkdir()
+    try:
+        alias = tmp_path / "alias"
+        alias.symlink_to(name, target_is_directory=True)
+        with pytest.raises(OSError, match="ambiguous Windows component"):
+            _recorder._stored(alias)
+    finally:
+        real.rmdir()
+
+
+@_windows
+def test_nt_namespace_input(tmp_path: Path) -> None:
+    name = "\\??\\" + str(tmp_path / "file")
+    with pytest.raises(UnsupportedOperationError, match="cannot resolve"):
+        record(tmp_path, lambda _: sys.audit("open", name, "w", os.O_WRONLY))
+
+
+@_windows
 def test_outside_write_via_alias_is_not_a_lost_path(tmp_path: Path, symlinks: None) -> None:
     root = tmp_path / "work"
     root.mkdir()
@@ -964,20 +1047,42 @@ def test_dangling_junction_ancestor(tmp_path: Path) -> None:
 
 
 @_windows
-@pytest.mark.parametrize("kind", ["absolute", "root-relative", "extended"])
+@pytest.mark.parametrize("kind", ["absolute", "extended"])
 def test_dangling_link_rooted_target(tmp_path: Path, symlinks: None, kind: str) -> None:
     root = tmp_path / "inside"
     root.mkdir()
     target = root / "target"
     alias = tmp_path / "alias"
     name = str(target)
-    if kind == "root-relative":
-        name = name[len(target.drive) :]
-    elif kind == "extended":
+    if kind == "extended":
         name = "\\\\?\\" + name
     alias.symlink_to(name)
     result = record(root, lambda _: alias.write_bytes(b"new"))
     assert result.ops == (Link(0, "target", 1, False), Write(1, 0, b"new"))
+
+
+@_windows
+def test_dangling_link_single_backslash(tmp_path: Path, symlinks: None) -> None:
+    root = tmp_path / "inside"
+    root.mkdir()
+    target = root / "target"
+    alias = tmp_path / "alias"
+    alias.symlink_to(str(target)[len(target.drive) :])
+    with pytest.raises(UnsupportedOperationError, match="cannot resolve.*alias"):
+        record(root, lambda _: alias.write_bytes(b"new"))
+    assert target.read_bytes() == b"new"
+
+
+@_windows
+@pytest.mark.parametrize("target", [r"\Device\HarddiskVolume3\data", r"\DosDevices\C:\data", r"\??\C:\data"])
+def test_dangling_link_nt_target(
+    tmp_path: Path, symlinks: None, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    alias = tmp_path / "alias"
+    alias.symlink_to("missing")
+    monkeypatch.setattr(os, "readlink", lambda _: target)
+    with pytest.raises(OSError, match="ambiguous symlink target"):
+        _recorder._stored(alias)
 
 
 def test_missing_parents_under_link(tmp_path: Path, symlinks: None) -> None:
@@ -1272,8 +1377,11 @@ def test_verbatim_ordinary_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     result = record(tmp_path, run)
     assert result.ops == (
-        Truncate(1, 0), Write(1, 0, b"new"), Link(0, "dir", 2, True),
-        Link(2, "file", 3, False), Write(3, 0, b"data"),
+        Truncate(1, 0),
+        Write(1, 0, b"new"),
+        Link(0, "dir", 2, True),
+        Link(2, "file", 3, False),
+        Write(3, 0, b"data"),
     )
     assert replay(result) == {"old": b"new", "dir": None, "dir/file": b"data"}
 
@@ -1517,7 +1625,7 @@ def test_unknown_path_classification(tmp_path: Path, monkeypatch: pytest.MonkeyP
     p.write_bytes(b"a")
 
     def fail(path: Path) -> Path:
-        if path == p:
+        if path.name == p.name:
             raise PermissionError("cannot resolve")
         return original(path)
 

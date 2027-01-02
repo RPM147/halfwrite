@@ -129,22 +129,33 @@ def _check_windows_parts(name: str) -> None:
 
 def _verbatim(path: Path) -> Path:
     name = str(path)
-    if not path.is_absolute() or name.startswith("\\\\.\\"):
+    if name.startswith("\\??\\") or not path.is_absolute():
         raise OSError(f"unknown Windows namespace {name}")
     if name.startswith(_VERBATIM):
         return path
-    if name.startswith("\\\\"):
+    if name.startswith("\\\\.\\"):
+        name = name[4:]
+    elif name.startswith("\\\\"):
         name = "UNC\\" + name[2:]
     return Path(_VERBATIM + name)
 
 
-def _windows_device(path: Path) -> bool:
+def _windows_full(path: Path) -> str:
+    # Normalize the entire input before splitting off a leaf. Win32 trims
+    # trailing dots and spaces differently on the last component.
+    name = str(path)
+    if name.startswith((_VERBATIM, "\\??\\")):
+        return name
+    return os.path.abspath(path)
+
+
+def _windows_device(path: Path, name: str | None = None) -> bool:
     # GetFullPathName expands bare DOS names such as CON. Keep drive, UNC
     # and extended file paths on the normal filesystem resolution path.
     if ".." in path.parts or str(path).startswith((_VERBATIM, "\\??\\")):
         # Windows and ntpath disagree on "..": \\.\pipe\..\C:\file is a file, not a pipe.
         return False
-    name = os.path.abspath(path)
+    name = name or _windows_full(path)
     if not name.startswith("\\\\.\\"):
         return False
     device = name[4:].rstrip("\\").upper()
@@ -159,11 +170,12 @@ def _spelling(path: Path) -> Path:
     """Find the stored last component without following a link, even a dangling one."""
     if os.name != "nt" and sys.platform != "darwin":
         return path
+    lookup = _verbatim(path) if os.name == "nt" else path
     try:
-        info = path.lstat()
+        info = lookup.lstat()
     except FileNotFoundError:
         return path
-    names = os.listdir(path.parent)
+    names = os.listdir(lookup.parent)
     if path.name in names:
         return path
 
@@ -173,7 +185,7 @@ def _spelling(path: Path) -> Path:
     # Identity alone cannot distinguish multiple hard links in this directory.
     matches = []
     for name in names:
-        candidate = path.parent / name
+        candidate = lookup.parent / name
         try:
             if os.path.samestat(info, candidate.lstat()):
                 matches.append(candidate)
@@ -183,7 +195,7 @@ def _spelling(path: Path) -> Path:
         matches = [p for p in matches if folded(p.name) == folded(path.name)]
     if len(matches) != 1:
         raise OSError(f"cannot recover stored spelling of {path}")
-    return matches[0]
+    return path.with_name(matches[0].name)
 
 
 def _missing_path(path: Path) -> Path:
@@ -192,14 +204,6 @@ def _missing_path(path: Path) -> Path:
 
     # Let Windows resolve the longest existing prefix. Non-strict ntpath
     # can substitute a dangling target before resolving its parent aliases.
-    # Apply DOS normalization once, only to plain caller input. The kernel
-    # substitutes link targets literally, even beyond MAX_PATH.
-    if not str(path).startswith(_VERBATIM):
-        if str(path).startswith(("\\\\.\\", "\\??\\")):
-            raise OSError(f"unknown Windows namespace {path}")
-        path = Path(os.path.abspath(path))
-    path = _verbatim(path)
-    _check_windows_parts(str(path))
     for _ in range(64):
         existing = path
         while True:
@@ -221,7 +225,8 @@ def _missing_path(path: Path) -> Path:
         raw = os.readlink(existing)
         _check_windows_parts(raw)
         target = Path(raw)
-        if raw.startswith("\\??\\") or (target.drive and not target.root):
+        # readlink cannot distinguish a drive-root-relative name from an NT path.
+        if (raw.startswith("\\") and not raw.startswith("\\\\")) or (target.drive and not target.root):
             raise OSError(f"ambiguous symlink target {target} at {existing}")
         parent = _verbatim(Path(os.path.realpath(existing.parent, strict=True)))
         path = _verbatim(parent / target / tail)
@@ -231,6 +236,11 @@ def _missing_path(path: Path) -> Path:
 def _stored(path: Path) -> Path:
     # realpath expands Windows short names. On case-insensitive POSIX volumes
     # it preserves the spelling supplied by the caller.
+    if os.name == "nt" and not str(path).startswith(_VERBATIM):
+        path = _verbatim(Path(_windows_full(path)))
+    if os.name == "nt" and ".." in path.parts:
+        # Python and the kernel disagree on ".." after a link in a verbatim path.
+        raise OSError(f"ambiguous '..' in {path}")
     try:
         resolved = Path(os.path.realpath(path, strict=True))
     except FileNotFoundError:
@@ -238,6 +248,8 @@ def _stored(path: Path) -> Path:
         resolved = _missing_path(path)
     if os.name == "nt":
         name = str(resolved)
+        # Do not return a plain path that a subsequent lookup could reinterpret.
+        _check_windows_parts(name)
         if name.startswith(("\\\\?\\", "\\\\.\\")):
             tail = name[4:]
             if tail[:4].upper() == "UNC\\":
@@ -262,6 +274,8 @@ def _stored(path: Path) -> Path:
 class _Recorder:
     def __init__(self, root: Path, on_op: Callable[[int, Op], None] | None):
         self.root = root
+        # Compare plain paths, but never let a lookup normalize a stored name again.
+        self.io_root = _verbatim(root) if os.name == "nt" else root
         self.returned = False
         self.thread = threading.current_thread()
         self.threads: set[threading.Thread] = set()
@@ -269,7 +283,13 @@ class _Recorder:
         self.on_op = on_op
         self.issues: list[str] = []
         self.ops: list[Op] = []
-        tree = snapshot(root, self.issues)
+        tree = snapshot(self.io_root, self.issues)
+        if os.name == "nt":
+            try:
+                for name in tree:
+                    _check_windows_parts(name)
+            except OSError as exc:
+                self.issues.append(f"snapshot: {exc}")
         if self.issues:
             raise UnsupportedOperationError(diagnostic("\n".join(self.issues)))
         self.start, self.nodes = initial(tree)
@@ -321,7 +341,7 @@ class _Recorder:
         if stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode):
             if info.st_nlink:
                 for name in self.nodes:
-                    if os.path.samestat(info, os.lstat(self.root / name)):
+                    if os.path.samestat(info, os.lstat(self.io_root / name)):
                         return name
             return self.detached.get((info.st_dev, info.st_ino))
         return None
@@ -364,16 +384,21 @@ class _Recorder:
                 _check_windows_parts(raw)
             if dir_fd is not None and not path.is_absolute():
                 path = self._directory(dir_fd) / path
-            if os.name == "nt" and _windows_device(path):
-                return None
+            if os.name == "nt":
+                name = _windows_full(path)
+                if _windows_device(path, name):
+                    return None
+                path = _verbatim(Path(name))
             if follow or not path.name or path.name == "..":
                 resolved = _stored(path)
             else:
                 resolved = _spelling(_stored(path.parent) / path.name)
+                if os.name == "nt":
+                    _check_windows_parts(resolved.name)
             if not resolved.is_absolute():
                 raise ValueError("expected absolute path")
             if resolved.is_relative_to(self.root):
-                if not follow and raw.endswith((os.sep, os.altsep or os.sep)) and resolved.is_symlink():
+                if not follow and raw.endswith((os.sep, os.altsep or os.sep)) and path.is_symlink():
                     issues.append(f"{call}: symlink {raw}; omit the trailing separator")
                 return "/".join(resolved.relative_to(self.root).parts)
             return None
@@ -426,7 +451,7 @@ class _Recorder:
         self.nodes[path] = node
         self.paths[node] = path
         if symlink:
-            entry = self.root / path
+            entry = self.io_root / path
             try:
                 link = read_symlink(entry, entry.lstat())
             except (OSError, UntrackedIOError) as exc:
@@ -584,7 +609,7 @@ class _Recorder:
 
     def finish(self) -> Recording:
         result = replace(self.start, ops=tuple(self.ops), threads=max(1, len(self.threads)))
-        actual = snapshot(self.root, self.issues)
+        actual = snapshot(self.io_root, self.issues)
         if self.issues:
             raise UnsupportedOperationError(diagnostic("\n".join(dict.fromkeys(self.issues))))
         expected = replay(result)
@@ -832,7 +857,7 @@ def _path_call(
         src = rec.path(source, directory, call=f"os.{call}", pending=pending, follow=call not in _ENTRIES)
     if pair:
         dst = rec.path(target, other, call=modifying, pending=pending, follow=False)
-    if call == "link" and src is not None and (rec.root / src).is_symlink():
+    if call == "link" and src is not None and (rec.io_root / src).is_symlink():
         pending.append(f"os.link: hard link of symlink {src}; link the regular file directly")
     # An unlink can be lost in a power failure. Writes through pre-existing
     # descriptors still matter even after the last name disappears.
@@ -842,7 +867,7 @@ def _path_call(
     if removed not in rec.nodes:
         removed = None
     try:
-        previous = os.lstat(rec.root / removed) if removed else None
+        previous = os.lstat(rec.io_root / removed) if removed else None
     except OSError:
         previous = None
     event = {"replace": "os.rename", "unlink": "os.remove", "open": "open"}.get(call, "os." + call)
@@ -857,7 +882,8 @@ def _path_call(
         # POSIX preserves both hard links. Windows can remove the source, or
         # change only the spelling. A case-insensitive existence test can't tell.
         try:
-            if (rec.root / src).name in os.listdir((rec.root / src).parent):
+            source_path = rec.io_root / src
+            if source_path.name in os.listdir(source_path.parent):
                 return result
         except OSError as exc:
             rec.issues.append(f"os.{call}: cannot verify source spelling of {src}: {exc}")

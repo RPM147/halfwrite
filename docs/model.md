@@ -22,6 +22,8 @@ Data belongs to the file, not to its name: all hard links of a file show the sam
 
 A symbolic link is a directory entry with a target that never changes, and both become durable together. Renaming or removing it does not affect its target. Only relative targets without `..` are supported. They cannot leave `root`, so a state means the same in every directory.
 
+On Windows, a path is also resolved when it leads into the recording root from outside, through a symbolic link or junction. A path that Windows and Python could read differently is inconclusive: stored names that end in a dot or space or are device names such as `NUL`, `..` in a `\\?\` path, and dangling links whose target starts with a single backslash. Links with unusual targets that only low-level system calls can create are not tested systematically.
+
 ## Model `kill`: the process dies, the system survives
 
 For every crash point k from 0 to N: operations 1 to k took effect, the rest never happened. The operating system still holds everything that was handed to it, so nothing is lost or reordered.

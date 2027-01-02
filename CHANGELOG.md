@@ -4,6 +4,7 @@
 
 - Hard links are followed: backups with `os.link`, and publishing a file without overwriting another one.
 - Symbolic links with a relative target are followed: for example switching `current` from one version to the next. Absolute targets and targets with `..` stay inconclusive.
+- Windows: paths through junctions, short names and `\\?\` paths are resolved as Windows resolves them. Files whose stored name is ambiguous there, such as `NUL` or a name that ends in a dot or space, are inconclusive.
 - The message for untracked changes says what to do about `numpy.save` and other native code.
 
 ## 0.4.0
