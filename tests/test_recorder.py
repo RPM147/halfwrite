@@ -335,6 +335,30 @@ def test_failed_untracked_truncate(tmp_path: Path) -> None:
             record(tmp_path, lambda root: os.ftruncate(f.fileno(), 0))
 
 
+@_posix
+def test_failed_special_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "inside"
+    root.mkdir()
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    original = _recorder._stored
+
+    def unresolved(path: Path) -> Path:
+        if path == fifo:
+            raise PermissionError("cannot resolve fifo")
+        return original(path)
+
+    monkeypatch.setattr(_recorder, "_stored", unresolved)
+
+    def run(_: Path) -> None:
+        with pytest.raises(OSError):
+            os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)  # no reader
+
+    assert not record(root, run).ops
+    with pytest.raises(UnsupportedOperationError, match="cannot resolve fifo"):
+        record(root, lambda _: os.close(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)))
+
+
 @pytest.mark.parametrize("kind", ["fd", "path", "ftruncate"])
 def test_truncate_indices(tmp_path: Path, kind: str) -> None:
     class Index:
@@ -632,10 +656,23 @@ def test_unsupported_targets(tmp_path: Path, symlinks: None, setup: bool, target
         record(tmp_path, lambda root: None if setup else (link(root), (root / "s").unlink()))
 
 
-def test_unreadable_or_empty_symlink(tmp_path: Path, symlinks: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(UnsupportedOperationError, match="empty.*relative"):
-        record(tmp_path, lambda root: os.symlink("", root / "x"))
+def test_failed_empty_symlink(tmp_path: Path, symlinks: None) -> None:
+    def run(root: Path) -> None:
+        with pytest.raises(OSError):
+            os.symlink("", root / "x")
 
+    assert not record(tmp_path, run).ops
+
+
+def test_missing_symlink_source(tmp_path: Path) -> None:
+    def run(root: Path) -> None:
+        with pytest.raises(TypeError):
+            os.symlink(dst=root / "x")
+
+    assert not record(tmp_path, run).ops
+
+
+def test_unreadable_symlink(tmp_path: Path, symlinks: None, monkeypatch: pytest.MonkeyPatch) -> None:
     original = os.readlink
 
     def unreadable(path: Path) -> str:
@@ -647,6 +684,11 @@ def test_unreadable_or_empty_symlink(tmp_path: Path, symlinks: None, monkeypatch
     monkeypatch.setattr(os, "readlink", unreadable)
     with pytest.raises(UnsupportedOperationError, match="cannot read symlink.*relative"):
         record(tmp_path, lambda _: None)
+
+    (tmp_path / "s").unlink()
+    monkeypatch.setattr(os, "readlink", lambda p: "" if p == tmp_path / "s" else original(p))
+    with pytest.raises(UnsupportedOperationError, match="nonempty relative"):
+        record(tmp_path, lambda root: (root / "s").symlink_to("absent"))
 
 
 @pytest.mark.parametrize("inbound", [False, True])
@@ -736,25 +778,106 @@ def test_link_dir_fd(tmp_path: Path, symlinks: None, argument: str) -> None:
         record(tmp_path, run)
 
 
+def test_failed_mkdir_trailing_separator(tmp_path: Path, symlinks: None) -> None:
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "cur").symlink_to("dir", target_is_directory=True)
+    result = record(tmp_path, lambda root: os.makedirs(str(root / "cur") + os.sep, exist_ok=True))
+    assert result.ops == ()
+
+
+def test_failed_hard_link_of_symlink(tmp_path: Path, symlinks: None) -> None:
+    (tmp_path / "data").touch()
+    (tmp_path / "s").symlink_to("data")
+
+    def run(root: Path) -> None:
+        with pytest.raises(FileExistsError):
+            os.link(root / "s", root / "data")
+
+    assert not record(tmp_path, run).ops
+
+
 def test_trailing_separator(tmp_path: Path, symlinks: None) -> None:
     (tmp_path / "dir").mkdir()
     (tmp_path / "s").symlink_to("dir", target_is_directory=True)
 
-    def run(root: Path) -> None:
-        try:
-            os.rmdir(str(root / "s") + os.sep)
-        except OSError:
-            pass
-
+    name = str(tmp_path / "s") + os.sep
     with pytest.raises(UnsupportedOperationError, match="trailing separator"):
-        record(tmp_path, run)
+        record(tmp_path, lambda _: sys.audit("os.rmdir", name, -1))
+
+    removed = False
+
+    def run(root: Path) -> None:
+        nonlocal removed
+        try:
+            os.rmdir(name)
+            removed = True
+        except OSError:
+            assert (root / "s").is_symlink()
+
+    try:
+        result = record(tmp_path, run)
+    except UnsupportedOperationError as exc:
+        assert "trailing separator" in str(exc) and removed
+    else:
+        assert not result.ops and not removed
+
+
+def test_symlink_descriptor_never_syncs_target(
+    tmp_path: Path, symlinks: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, link = tmp_path / "target", tmp_path / "s"
+    target.touch()
+    link.symlink_to("target")
+    info, link_info = target.stat(), link.lstat()
+    fstat = os.fstat
+
+    def link_fstat(fd: int) -> os.stat_result:
+        actual = fstat(fd)
+        return link_info if os.path.samestat(actual, info) else actual
+
+    def run(root: Path) -> None:
+        # Simulate the descriptor returned by macOS O_SYMLINK, including a successful sync.
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fstat", link_fstat)
+            fd = os.open(link, os.O_RDWR)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    ops: list[Op] = []
+    with pytest.raises(UnsupportedOperationError, match="symlink"):
+        record(tmp_path, run, on_op=lambda _, op: ops.append(op))
+    assert not ops
+
+
+@pytest.mark.skipif(not hasattr(os, "O_SYMLINK"), reason="macOS O_SYMLINK")
+def test_native_symlink_descriptor(tmp_path: Path, symlinks: None) -> None:
+    (tmp_path / "target").touch()
+    (tmp_path / "s").symlink_to("target")
+    with pytest.raises(UnsupportedOperationError, match="symlink"):
+        record(tmp_path, lambda root: os.close(os.open(root / "s", os.O_SYMLINK)))
 
 
 @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="O_PATH")
 def test_open_link_itself(tmp_path: Path, symlinks: None) -> None:
     (tmp_path / "s").symlink_to("missing")
-    with pytest.raises(UnsupportedOperationError, match="O_NOFOLLOW"):
+    with pytest.raises(UnsupportedOperationError, match="symlink"):
         record(tmp_path, lambda root: os.close(os.open(root / "s", os.O_PATH | os.O_NOFOLLOW)))
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="O_PATH")
+def test_open_cyclic_link_itself(tmp_path: Path, symlinks: None) -> None:
+    (tmp_path / "s").symlink_to("s")
+    flags = os.O_PATH | os.O_NOFOLLOW
+
+    def failed(root: Path) -> None:
+        with pytest.raises(OSError):
+            os.open(root / "s", flags | os.O_DIRECTORY)
+
+    assert not record(tmp_path, failed).ops
+    with pytest.raises(UnsupportedOperationError, match="cannot resolve|symlink"):
+        record(tmp_path, lambda root: os.close(os.open(root / "s", flags)))
 
 
 @_windows
@@ -772,6 +895,59 @@ def test_windows_crt_and_case(tmp_path: Path) -> None:
     result = record(tmp_path, run)
     assert result.ops == (Write(2, 0, b"abc\r\n"), Truncate(2, 0))
     assert result.ops[0].path == "Folder/Long File Name"
+
+
+@_windows
+def test_missing_path_resolution_stuck_on_link(
+    tmp_path: Path, symlinks: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "inside"
+    root.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(Path("inside") / "missing")
+    original = os.path.realpath
+
+    def stuck(path: Path, *, strict: bool = False) -> str:
+        if not strict and Path(path) == alias:
+            return str(alias)  # ntpath suppresses readlink errors in non-strict mode
+        return original(path, strict=strict)
+
+    monkeypatch.setattr(os.path, "realpath", stuck)
+    with pytest.raises(UnsupportedOperationError, match="cannot resolve.*alias"):
+        record(root, lambda _: sys.audit("open", str(alias), "w", os.O_WRONLY))
+
+
+@_windows
+def test_missing_path_resolution_cycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "inside"
+    root.mkdir()
+    first, second = tmp_path / "alias1", tmp_path / "alias2"
+    original = os.path.realpath
+
+    def cycle(path: Path, *, strict: bool = False) -> str:
+        if Path(path) not in (first, second):
+            return original(path, strict=strict)
+        if strict:
+            raise FileNotFoundError(path)
+        return str(second if Path(path) == first else first)
+
+    monkeypatch.setattr(os.path, "realpath", cycle)
+    with pytest.raises(UnsupportedOperationError, match="cannot resolve.*alias1"):
+        record(root, lambda _: sys.audit("open", str(first), "w", os.O_WRONLY))
+
+
+def test_missing_parents_under_link(tmp_path: Path, symlinks: None) -> None:
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "alias").symlink_to("dir", target_is_directory=True)
+    (tmp_path / "dir/link").symlink_to("absent", target_is_directory=True)
+    missing = tmp_path / "alias/link/sub/file"
+    assert _recorder._stored(missing) == tmp_path.resolve() / "dir/absent/sub/file"
+
+    def run(_: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            missing.write_bytes(b"data")
+
+    assert not record(tmp_path, run).ops
 
 
 @_windows

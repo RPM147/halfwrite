@@ -1108,6 +1108,61 @@ def symlinks(tmp_path: Path) -> None:
     probe.unlink()
 
 
+@pytest.mark.parametrize(
+    "via",
+    [
+        "ancestor",
+        pytest.param("short", marks=pytest.mark.skipif(os.name != "nt", reason="Windows short names")),
+        pytest.param("cwd", marks=pytest.mark.skipif(os.name != "nt", reason="Windows short names")),
+    ],
+)
+def test_dangling_link_write_before_replace(tmp_path: Path, symlinks: None, via: str) -> None:
+    folder = "Long Folder Name"
+    link = "Long Symlink"
+
+    def setup(root: Path) -> None:
+        directory = root / folder
+        directory.mkdir()
+        (directory / link).symlink_to("target")
+        if via == "ancestor":
+            (directory / "chain").symlink_to(link)
+            (root.parent / "alias").symlink_to(root.name, target_is_directory=True)
+
+    def run(root: Path) -> None:
+        directory = root / folder
+        if via == "ancestor":
+            path = root.parent / "alias" / folder / "chain"
+        else:
+            import ctypes
+
+            buf = ctypes.create_unicode_buffer(32768)
+            assert ctypes.windll.kernel32.GetShortPathNameW(str(directory / link), buf, len(buf))
+            path = Path(buf.value)
+            if path.is_relative_to(root):
+                pytest.skip("no short name for the recording root on this volume")
+        if via == "cwd":
+            cwd = Path.cwd()
+            try:
+                os.chdir(path.parent)
+                Path(link).write_bytes(b"CORRUPT")
+            finally:
+                os.chdir(cwd)
+        else:
+            path.write_bytes(b"CORRUPT")
+        tmp = directory / "tmp"
+        tmp.write_bytes(b"ok")
+        _sync(tmp)
+        tmp.replace(directory / "target")
+
+    def check(root: Path) -> bool:
+        target = root / folder / "target"
+        return not target.exists() or target.read_bytes() != b"CORRUPT"
+
+    with pytest.raises(CrashSafetyError, match="process kill") as caught:
+        check_crash_safety(run, check, setup=setup, workdir=tmp_path, models=("kill",))
+    assert caught.value.state.tree[f"{folder}/target"] == b"CORRUPT"
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows infers directory type from an existing target")
 def test_dangling_link_that_later_points_to_directory(tmp_path: Path, symlinks: None) -> None:
     def run(root: Path) -> None:

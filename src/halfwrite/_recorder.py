@@ -160,6 +160,31 @@ def _spelling(path: Path) -> Path:
     return matches[0]
 
 
+def _missing_path(path: Path) -> Path:
+    # POSIX realpath walks the parents before substituting a dangling target.
+    # ntpath can instead return the target under the caller's still-aliased
+    # parent. Resolve again until even the spelling of that parent is stable.
+    if os.name != "nt":
+        return Path(os.path.realpath(path))
+    current = str(path)
+    seen: set[str] = set()
+    while current not in seen and len(seen) < 64:
+        seen.add(current)
+        resolved = os.path.realpath(current)
+        if resolved == current:
+            # Non-strict realpath can swallow a readlink error and leave the
+            # link itself in place. Its name says nothing about the target.
+            try:
+                info = os.lstat(resolved)
+            except FileNotFoundError:
+                return Path(resolved)
+            if reparse(info) or stat.S_ISLNK(info.st_mode):
+                raise OSError(f"unresolved link at {resolved}")
+            return Path(resolved)
+        current = resolved
+    raise OSError(f"path resolution did not converge for {path}")
+
+
 def _stored(path: Path) -> Path:
     # realpath expands Windows short names. On case-insensitive POSIX volumes
     # it preserves the spelling supplied by the caller.
@@ -167,7 +192,7 @@ def _stored(path: Path) -> Path:
         resolved = Path(os.path.realpath(path, strict=True))
     except FileNotFoundError:
         # Creation commonly names a missing final component.
-        resolved = Path(os.path.realpath(path))
+        resolved = _missing_path(path)
     if os.name == "nt":
         name = str(resolved)
         if name.startswith(("\\\\?\\", "\\\\.\\")):
@@ -286,6 +311,7 @@ class _Recorder:
         pending: list[str] | None = None,
         follow: bool = True,
     ) -> str | None:
+        issues = self.issues if pending is None else pending
         try:
             if isinstance(value, int):
                 return self._fd_path(value)
@@ -303,13 +329,12 @@ class _Recorder:
                 raise ValueError("expected absolute path")
             if resolved.is_relative_to(self.root):
                 if not follow and raw.endswith((os.sep, os.altsep or os.sep)) and resolved.is_symlink():
-                    self.issues.append(f"{call}: symlink {raw}; omit the trailing separator")
+                    issues.append(f"{call}: symlink {raw}; omit the trailing separator")
                 return "/".join(resolved.relative_to(self.root).parts)
             return None
         except (ValueError, TypeError, OSError, RuntimeError, OverflowError, AttributeError) as exc:
             if call:
                 base = f" dir_fd={dir_fd}" if dir_fd is not None else ""
-                issues = self.issues if pending is None else pending
                 issues.append(f"{call}{base}: cannot resolve {value!r}: {exc}")
             return None
 
@@ -411,6 +436,9 @@ class _Recorder:
         except OSError as exc:
             if flags & _WRITE_FLAGS:
                 self.issues.append(f"os.open: cannot identify {path}: {exc}")
+            return
+        if stat.S_ISLNK(info.st_mode):
+            self.issues.append(f"os.open: symlink descriptor; open the target {path} directly")
             return
         if flags & getattr(os, "O_TEMPORARY", 0):
             self.issues.append(f"os.open O_TEMPORARY: {path}; use delete=False and unlink explicitly")
@@ -755,13 +783,12 @@ def _path_call(
     pending: list[str] = []
     src = dst = None
     if call != "symlink":
-        src = rec.path(source, directory, call=modifying, pending=pending, follow=call not in _ENTRIES)
+        # Even a read-only open can succeed on a link whose target cannot be resolved.
+        src = rec.path(source, directory, call=f"os.{call}", pending=pending, follow=call not in _ENTRIES)
     if pair:
         dst = rec.path(target, other, call=modifying, pending=pending, follow=False)
-    if call == "symlink" and dst is not None and not source:
-        raise UnsupportedOperationError("os.symlink: empty target; use a nonempty relative target")
     if call == "link" and src is not None and (rec.root / src).is_symlink():
-        rec.issues.append(f"os.link: hard link of symlink {src}; link the regular file directly")
+        pending.append(f"os.link: hard link of symlink {src}; link the regular file directly")
     # An unlink can be lost in a power failure. Writes through pre-existing
     # descriptors still matter even after the last name disappears.
     removed = src if call in ("unlink", "remove", "rmdir") else None
@@ -836,11 +863,7 @@ def _path_step(call: str, original: Callable[..., Any], args: tuple[Any, ...], k
             return _path_call(rec, call, original, args, kw, None)
         name = args[0] if args else kw["path"]
         directory = kw.get("dir_fd")
-        flags = args[1] if len(args) > 1 else kw.get("flags", 0)
-        if flags & getattr(os, "O_PATH", 0) and flags & getattr(os, "O_NOFOLLOW", 0):
-            entry = rec.path(name, directory, call="os.open", follow=False)
-            if entry is not None and (rec.root / entry).is_symlink():
-                rec.issues.append(f"os.open O_PATH|O_NOFOLLOW: {entry}; open the target directly")
+        pending: list[str] = []
         if not (os.name == "nt" and _windows_device(Path(os.fsdecode(name)))):
             before = _stat(name, directory)
             if before is None or stat.S_IFMT(before.st_mode) not in (
@@ -849,9 +872,9 @@ def _path_step(call: str, original: Callable[..., Any], args: tuple[Any, ...], k
                 stat.S_IFCHR,
             ):
                 return _path_call(rec, call, original, args, kw, before)
-            path = rec.path(name, directory, call="os.open")
+            path = rec.path(name, directory, call="os.open", pending=pending)
             if path is not None:
-                rec.issues.append(f"os.open: special file {rec.root / path}; use ordinary files")
+                pending.append(f"os.open: special file {rec.root / path}; use ordinary files")
             # Freeze the cwd while classifying a relative FIFO. Its peer
             # may have to change directories before opening the other end.
             if directory is None and not os.path.isabs(name):
@@ -861,7 +884,10 @@ def _path_step(call: str, original: Callable[..., Any], args: tuple[Any, ...], k
                 else:
                     kw["path"] = absolute
     with _expect(rec, "open"):
-        return original(*args, **kw)
+        result = original(*args, **kw)
+    for message in pending:
+        rec.issue(message)
+    return result
 
 
 def _write(
