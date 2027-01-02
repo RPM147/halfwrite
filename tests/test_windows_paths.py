@@ -187,7 +187,11 @@ def test_no_change_below_the_root_goes_unnoticed(tmp_path, seed):
             with open(file, "wb") as f:
                 f.write(b"data")
         names = ["new", "file", "FILE", "a\\new", "a\\file", "a\\empty", ".\\new", "new.", "file "]
-        if call == "rmdir":
+        if call == "unlink":
+            names = ["file", "FILE", "a\\file", "file ", "a\\.\\file."]
+        if rng.random() < 0.2:
+            names = ["new \\", "new..\\", "new/", "NUL", "NUL\\"]
+        elif call == "rmdir":
             names = ["empty", "EMPTY.", "a\\empty", "a\\.\\empty "]
         path = rng.choice(doors(rng, root, outside)) + "\\" + rng.choice(names)
         form = rng.choice(["plain", "plain", "verbatim", "device", "short", "relative"])

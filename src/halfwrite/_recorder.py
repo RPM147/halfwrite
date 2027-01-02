@@ -140,22 +140,19 @@ def _verbatim(path: Path) -> Path:
     return Path(_VERBATIM + name)
 
 
-def _windows_full(path: Path) -> str:
-    # Normalize the entire input before splitting off a leaf. Win32 trims
-    # trailing dots and spaces differently on the last component.
-    name = str(path)
-    if name.startswith((_VERBATIM, "\\??\\")):
-        return name
-    return os.path.abspath(path)
+def _windows_full(raw: str) -> str:
+    # Ask Windows about the raw text, before Path or ntpath drop a trailing
+    # separator: "dir \\" keeps its space, and "NUL\\" is a directory.
+    if raw.startswith((_VERBATIM, "\\??\\")):
+        return raw
+    try:
+        return cast(str, import_module("nt")._getfullpathname(raw))
+    except (OSError, ValueError):
+        return raw  # Not a usable path. Resolving it fails.
 
 
-def _windows_device(path: Path, name: str | None = None) -> bool:
-    # GetFullPathName expands bare DOS names such as CON. Keep drive, UNC
-    # and extended file paths on the normal filesystem resolution path.
-    if ".." in path.parts or str(path).startswith((_VERBATIM, "\\??\\")):
-        # Windows and ntpath disagree on "..": \\.\pipe\..\C:\file is a file, not a pipe.
-        return False
-    name = name or _windows_full(path)
+def _windows_device(name: str) -> bool:
+    # name is a full path. Windows expands bare DOS names such as CON.
     if not name.startswith("\\\\.\\"):
         return False
     device = name[4:].rstrip("\\").upper()
@@ -237,7 +234,7 @@ def _stored(path: Path) -> Path:
     # realpath expands Windows short names. On case-insensitive POSIX volumes
     # it preserves the spelling supplied by the caller.
     if os.name == "nt" and not str(path).startswith(_VERBATIM):
-        path = _verbatim(Path(_windows_full(path)))
+        path = _verbatim(Path(_windows_full(str(path))))
     if os.name == "nt" and ".." in path.parts:
         # Python and the kernel disagree on ".." after a link in a verbatim path.
         raise OSError(f"ambiguous '..' in {path}")
@@ -385,8 +382,8 @@ class _Recorder:
             if dir_fd is not None and not path.is_absolute():
                 path = self._directory(dir_fd) / path
             if os.name == "nt":
-                name = _windows_full(path)
-                if _windows_device(path, name):
+                name = _windows_full(raw)
+                if _windows_device(name):
                     return None
                 path = _verbatim(Path(name))
             if follow or not path.name or path.name == "..":
@@ -935,7 +932,7 @@ def _path_step(call: str, original: Callable[..., Any], args: tuple[Any, ...], k
         name = args[0] if args else kw["path"]
         directory = kw.get("dir_fd")
         pending: list[str] = []
-        if not (os.name == "nt" and _windows_device(Path(os.fsdecode(name)))):
+        if not (os.name == "nt" and _windows_device(_windows_full(os.fsdecode(name)))):
             before = _stat(name, directory)
             if before is None or stat.S_IFMT(before.st_mode) not in (
                 stat.S_IFIFO,

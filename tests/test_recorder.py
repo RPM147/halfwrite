@@ -985,6 +985,49 @@ def test_resolved_parent_cannot_be_trimmed(tmp_path: Path, symlinks: None, name:
 
 
 @_windows
+@pytest.mark.parametrize(
+    "name",
+    ["dir \\", "dir..\\", "dir. \\", "dir .\\", "dir \\.\\", "dir /", "NUL\\", "NUL/", "NUL \\"],
+)
+@pytest.mark.parametrize("relative", [False, True])
+def test_trailing_separator_keeps_the_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, relative: bool
+) -> None:
+    # Windows trims "dir " to "dir", but not "dir \\". Nothing is left at the end.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "dir").mkdir()
+    other = name if relative else f"{tmp_path}\\{name}"
+
+    def rename(root: Path) -> None:
+        os.rename(root / "dir", other)
+        assert os.listdir(root) != ["dir"]
+        os.rename(other, root / "dir")
+
+    def make(root: Path) -> None:
+        os.mkdir(other)
+        assert len(os.listdir(root)) == 2
+        os.rmdir(other)
+
+    for run in (rename, make):
+        with pytest.raises(UnsupportedOperationError, match="ambiguous Windows component"):
+            record(tmp_path, run)
+
+
+@_windows
+@pytest.mark.parametrize("prefix", ["\\\\.\\C:\\..\\", "//./C:/../", "\\\\.\\\\", "//.//"])
+def test_device_namespace_spelling(tmp_path: Path, prefix: str) -> None:
+    name = prefix + str(tmp_path / "file")
+
+    def run(root: Path) -> None:
+        with open(name, "wb") as f:
+            f.write(b"new")
+        assert (root / "file").read_bytes() == b"new"
+
+    result = record(tmp_path, run)
+    assert result.ops == (Link(0, "file", 1, False), Write(1, 0, b"new"))
+
+
+@_windows
 def test_nt_namespace_input(tmp_path: Path) -> None:
     name = "\\??\\" + str(tmp_path / "file")
     with pytest.raises(UnsupportedOperationError, match="cannot resolve"):
@@ -1359,21 +1402,14 @@ def test_device_prefix(tmp_path: Path, prefix: str, extended_root: bool) -> None
 
 
 @_windows
-def test_verbatim_ordinary_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_verbatim_ordinary_entries(tmp_path: Path) -> None:
     (tmp_path / "old").write_bytes(b"old")
-    abspath = os.path.abspath
-
-    def plain_only(path: Path) -> str:
-        assert not str(path).startswith("\\\\?\\")
-        return abspath(path)
 
     def run(root: Path) -> None:
         path = Path("\\\\?\\" + str(root))
-        with monkeypatch.context() as patch:
-            patch.setattr(os.path, "abspath", plain_only)
-            (path / "old").write_bytes(b"new")
-            (path / "dir").mkdir()
-            (path / "dir/file").write_bytes(b"data")
+        (path / "old").write_bytes(b"new")
+        (path / "dir").mkdir()
+        (path / "dir/file").write_bytes(b"data")
 
     result = record(tmp_path, run)
     assert result.ops == (
@@ -1976,8 +2012,7 @@ def test_parent_reference_leaves_the_device_namespace(tmp_path: Path, device: st
             f.seek(0)
             f.write(b"old")
 
-    with pytest.raises(UnsupportedOperationError):
-        record(tmp_path, run)
+    assert record(tmp_path, run).ops == (Write(1, 0, b"bad"), Write(1, 0, b"old"))
 
 
 def _start(action: Callable[[], object]) -> tuple[threading.Thread, Future[object]]:
