@@ -939,7 +939,7 @@ def test_unreadable_dangling_ancestor(
     original = os.readlink
 
     def unreadable(path: Path) -> str:
-        if Path(path) == alias:
+        if Path(path) == Path("\\\\?\\" + str(alias)):
             raise PermissionError("unreadable ancestor")
         return original(path)
 
@@ -1254,7 +1254,41 @@ def test_device_prefix(tmp_path: Path, prefix: str, extended_root: bool) -> None
 
 
 @_windows
+def test_verbatim_ordinary_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "old").write_bytes(b"old")
+    abspath = os.path.abspath
+
+    def plain_only(path: Path) -> str:
+        assert not str(path).startswith("\\\\?\\")
+        return abspath(path)
+
+    def run(root: Path) -> None:
+        path = Path("\\\\?\\" + str(root))
+        with monkeypatch.context() as patch:
+            patch.setattr(os.path, "abspath", plain_only)
+            (path / "old").write_bytes(b"new")
+            (path / "dir").mkdir()
+            (path / "dir/file").write_bytes(b"data")
+
+    result = record(tmp_path, run)
+    assert result.ops == (
+        Truncate(1, 0), Write(1, 0, b"new"), Link(0, "dir", 2, True),
+        Link(2, "file", 3, False), Write(3, 0, b"data"),
+    )
+    assert replay(result) == {"old": b"new", "dir": None, "dir/file": b"data"}
+
+
+@_windows
+@pytest.mark.parametrize("component", [".", "..", "dir.", "dir ", "NUL", "con.txt", "COM1", "LPT9.log"])
+def test_verbatim_ambiguous_component(tmp_path: Path, component: str) -> None:
+    name = f"\\\\?\\{tmp_path.parent}\\{component}\\file"
+    with pytest.raises(UnsupportedOperationError, match="cannot resolve"):
+        record(tmp_path, lambda _: sys.audit("open", name, "w", os.O_WRONLY))
+
+
+@_windows
 def test_unc_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _recorder._verbatim(Path(r"\\server\share\dir")) == Path(r"\\?\UNC\server\share\dir")
     monkeypatch.setattr(os.path, "realpath", lambda p, **kw: str(p))
     assert _recorder._stored(Path(r"\\?\UNC\server\share\dir")) == Path(r"\\server\share\dir")
 

@@ -112,10 +112,36 @@ def _stat(path: Any, dir_fd: int | None = None) -> os.stat_result | None:
         return None
 
 
+_VERBATIM = "\\\\?\\"
+_DOS_NAMES = {"NUL", "CON", "CONIN$", "CONOUT$", "AUX", "PRN"} | {
+    prefix + digit for prefix in ("COM", "LPT") for digit in "0123456789¹²³"
+}
+
+
+def _check_windows_parts(name: str) -> None:
+    # Check the raw text before Path drops '.' components. These names cannot
+    # safely round-trip through the plain paths used for recording and replay.
+    for part in name.replace("/", "\\").split("\\"):
+        device = part.partition(".")[0].partition(":")[0].rstrip(" ").upper()
+        if part.endswith((".", " ")) or device in _DOS_NAMES:
+            raise OSError(f"ambiguous Windows component {part!r} in {name}")
+
+
+def _verbatim(path: Path) -> Path:
+    name = str(path)
+    if not path.is_absolute() or name.startswith("\\\\.\\"):
+        raise OSError(f"unknown Windows namespace {name}")
+    if name.startswith(_VERBATIM):
+        return path
+    if name.startswith("\\\\"):
+        name = "UNC\\" + name[2:]
+    return Path(_VERBATIM + name)
+
+
 def _windows_device(path: Path) -> bool:
     # GetFullPathName expands bare DOS names such as CON. Keep drive, UNC
     # and extended file paths on the normal filesystem resolution path.
-    if ".." in path.parts:
+    if ".." in path.parts or str(path).startswith((_VERBATIM, "\\??\\")):
         # Windows and ntpath disagree on "..": \\.\pipe\..\C:\file is a file, not a pipe.
         return False
     name = os.path.abspath(path)
@@ -166,7 +192,14 @@ def _missing_path(path: Path) -> Path:
 
     # Let Windows resolve the longest existing prefix. Non-strict ntpath
     # can substitute a dangling target before resolving its parent aliases.
-    path = Path(os.path.abspath(path))
+    # Apply DOS normalization once, only to plain caller input. The kernel
+    # substitutes link targets literally, even beyond MAX_PATH.
+    if not str(path).startswith(_VERBATIM):
+        if str(path).startswith(("\\\\.\\", "\\??\\")):
+            raise OSError(f"unknown Windows namespace {path}")
+        path = Path(os.path.abspath(path))
+    path = _verbatim(path)
+    _check_windows_parts(str(path))
     for _ in range(64):
         existing = path
         while True:
@@ -185,12 +218,13 @@ def _missing_path(path: Path) -> Path:
             if not stat.S_ISLNK(info.st_mode):
                 raise OSError(f"cannot resolve existing entry {existing}") from None
 
-        target = Path(os.readlink(existing))
-        # Lexical '..' can disagree with NTFS traversal through junctions.
-        if ".." in target.parts or (target.drive and not target.root):
+        raw = os.readlink(existing)
+        _check_windows_parts(raw)
+        target = Path(raw)
+        if raw.startswith("\\??\\") or (target.drive and not target.root):
             raise OSError(f"ambiguous symlink target {target} at {existing}")
-        parent = Path(os.path.realpath(existing.parent, strict=True))
-        path = parent / target / tail
+        parent = _verbatim(Path(os.path.realpath(existing.parent, strict=True)))
+        path = _verbatim(parent / target / tail)
     raise OSError(f"path resolution did not converge for {path}")
 
 
@@ -326,6 +360,8 @@ class _Recorder:
                 return self._fd_path(value)
             raw = os.fsdecode(value)
             path = Path(raw)
+            if os.name == "nt" and str(path).startswith(_VERBATIM):
+                _check_windows_parts(raw)
             if dir_fd is not None and not path.is_absolute():
                 path = self._directory(dir_fd) / path
             if os.name == "nt" and _windows_device(path):

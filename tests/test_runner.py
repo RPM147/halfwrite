@@ -8,6 +8,7 @@ import tempfile
 import threading
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
@@ -1108,6 +1109,96 @@ def symlinks(tmp_path: Path) -> None:
     probe.unlink()
 
 
+def _replace_corrupt_target(root: Path) -> None:
+    assert (root / "target").read_bytes() == b"CORRUPT"
+    tmp = root / "tmp"
+    tmp.write_bytes(b"ok")
+    _sync(tmp)
+    tmp.replace(root / "target")
+
+
+def _reject_corrupt_target(root: Path) -> bool:
+    target = root / "target"
+    return not target.exists() or target.read_bytes() != b"CORRUPT"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows verbatim names")
+@pytest.mark.parametrize(
+    ("name", "via_alias"),
+    [
+        ("dir.", False), ("dir ", False), ("link.", False),
+        ("dir.", True), ("dir ", True), ("link.", True), ("NUL.txt", True),
+    ],
+)
+def test_ambiguous_windows_write_before_replace(
+    tmp_path: Path, request: pytest.FixtureRequest, name: str, via_alias: bool
+) -> None:
+    import _winapi
+
+    if via_alias or name == "link.":
+        request.getfixturevalue("symlinks")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    entry = Path("\\\\?\\" + str(outside)) / name
+    relative = Path(name) if name == "link." else Path(name) / "target"
+
+    def setup(root: Path) -> None:
+        if name == "link.":
+            entry.symlink_to(root / "target")
+            cleanup.callback(entry.unlink)
+        else:
+            _winapi.CreateJunction(str(root), str(entry))
+            cleanup.callback(entry.rmdir)
+        if via_alias:
+            (outside / "alias").symlink_to(relative)
+
+    def run(root: Path) -> None:
+        path = outside / "alias" if via_alias else entry.parent / relative
+        path.write_bytes(b"CORRUPT")
+        _replace_corrupt_target(root)
+
+    # Ordinary cleanup would trim the unusual entry's name.
+    with ExitStack() as cleanup, pytest.raises(InconclusiveError, match="cannot resolve"):
+        check_crash_safety(run, _reject_corrupt_target, setup=setup, workdir=tmp_path)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows MAX_PATH")
+def test_long_dangling_link_before_replace(
+    tmp_path: Path, symlinks: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import _winapi
+
+    outside = Path("\\\\?\\" + str(tmp_path))
+    directory = outside / ("x" * 180) / ("y" * 90)
+    junction = directory / "dir"
+    alias = tmp_path / "alias"
+    lstat = os.lstat
+
+    def limited(path: Path, *args: object, **kwargs: object) -> os.stat_result:
+        # Reproduce MAX_PATH on hosts where long plain paths are enabled.
+        if len(str(path)) >= 260 and not str(path).startswith("\\\\?\\"):
+            raise FileNotFoundError(path)
+        return lstat(path, *args, **kwargs)
+
+    def setup(root: Path) -> None:
+        directory.mkdir(parents=True)
+        cleanup.callback(directory.parent.rmdir)
+        cleanup.callback(directory.rmdir)
+        _winapi.CreateJunction(str(root), str(junction))
+        cleanup.callback(junction.rmdir)
+        alias.symlink_to(junction.relative_to(outside) / "target")
+
+    def run(root: Path) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "lstat", limited)
+            alias.write_bytes(b"CORRUPT")
+        _replace_corrupt_target(root)
+
+    with ExitStack() as cleanup, pytest.raises(CrashSafetyError, match="process kill") as caught:
+        check_crash_safety(run, _reject_corrupt_target, setup=setup, workdir=tmp_path, models=("kill",))
+    assert caught.value.state.tree["target"] == b"CORRUPT"
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows dangling links")
 def test_dangling_link_parent_traversal_before_replace(tmp_path: Path, symlinks: None) -> None:
     def setup(root: Path) -> None:
@@ -1118,18 +1209,10 @@ def test_dangling_link_parent_traversal_before_replace(tmp_path: Path, symlinks:
 
     def run(root: Path) -> None:
         (root.parent / "alias/link").write_bytes(b"CORRUPT")
-        assert (root / "target").read_bytes() == b"CORRUPT"
-        tmp = root / "tmp"
-        tmp.write_bytes(b"ok")
-        _sync(tmp)
-        tmp.replace(root / "target")
-
-    def check(root: Path) -> bool:
-        target = root / "target"
-        return not target.exists() or target.read_bytes() != b"CORRUPT"
+        _replace_corrupt_target(root)
 
     with pytest.raises(InconclusiveError, match="cannot resolve.*link"):
-        check_crash_safety(run, check, setup=setup, workdir=tmp_path)
+        check_crash_safety(run, _reject_corrupt_target, setup=setup, workdir=tmp_path)
 
 
 @pytest.mark.parametrize(
