@@ -10,8 +10,9 @@ from pathlib import Path
 
 from ._errors import CrashSafetyError, InconclusiveError, InvalidCheckError, StateLimitError
 from ._model import CrashState, Enumeration, TreeKey, apply_ops, enumerate_states, kill_sources, validate
-from ._ops import Recording, Tree
+from ._ops import HardLinkTo, Recording, SymlinkTo, Tree
 from ._recorder import record
+from ._recorder_tree import read_symlink
 from ._report import Restart, describe_error, failure_report
 
 Callback = Callable[[Path], object]
@@ -40,12 +41,19 @@ def _materialise(parent: Path, tree: Tree) -> Path:
             path = root / name
             if data is None:
                 path.mkdir()
+            elif isinstance(data, HardLinkTo):
+                os.link(root / data.path, path)
+            elif isinstance(data, SymlinkTo):
+                os.symlink(data.target, path, target_is_directory=data.is_dir)
+                # Windows can infer directory type from an already existing target.
+                if read_symlink(path, path.lstat()) != data:
+                    raise OSError(f"symlink target or directory flag changed for {name}")
             else:
                 with path.open("xb") as stream:
                     stream.write(data)
     except BaseException as exc:
         shutil.rmtree(root, ignore_errors=True)
-        if isinstance(exc, (OSError, ValueError)):
+        if isinstance(exc, (OSError, ValueError, NotImplementedError)):
             raise InconclusiveError(f"could not recreate a crash state: {describe_error(exc)}") from exc
         raise
     return root

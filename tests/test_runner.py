@@ -26,7 +26,7 @@ from halfwrite import (
 )
 from halfwrite.__main__ import main
 from halfwrite._model import CrashState
-from halfwrite._ops import Link, Recording, Rename, Truncate, Write
+from halfwrite._ops import HardLinkTo, Link, Recording, Rename, SymlinkTo, Truncate, Write
 from halfwrite._report import failure_report
 
 SAVE = Recording(
@@ -913,6 +913,23 @@ def test_report_without_recovery_matches_legacy_bytes() -> None:
     )
 
 
+def test_plain_rename_report_keeps_legacy_hint_and_preview() -> None:
+    rec = Recording(
+        {1: b"old"}, {0: {"tmp": 1}},
+        (Write(1, 0, b"new", "tmp"), Rename(0, "tmp", 0, "file", path="tmp", dst_path="file")),
+    )
+    state = CrashState("power", 2, False, {"file": b"old"}, {1: "lost"})
+    assert failure_report(rec, state, Path("kept"), AssertionError("bad"), False) == (
+        "a power loss after step 2 of 2 breaks the check\n\n"
+        "   1  write   tmp  3 bytes at 0                   LOST: not synced before the crash\n"
+        "   2  rename  tmp -> file\n"
+        " >>> power loss\n\nfiles after the restart:\n"
+        "   file  3 bytes  b'old'\n   tmp  missing (before: 3 bytes)\n\n"
+        "check failed: AssertionError: bad\n"
+        "hint: sync tmp (flush, then os.fsync) before renaming it\nstate kept in: kept"
+    )
+
+
 def test_no_op_recovery_does_not_add_states(tmp_path: Path) -> None:
     def save(root: Path) -> None:
         (root / "f").write_bytes(b"new")
@@ -974,3 +991,204 @@ def test_generator_recovery_is_inconclusive(tmp_path: Path) -> None:
 
     with pytest.raises(InconclusiveError, match="recover returned an awaitable or generator"):
         check_crash_safety(lambda root: (root / "f").touch(), _pass, recover=recover, workdir=tmp_path)
+
+
+def test_no_clobber_publish(tmp_path: Path) -> None:
+    def publish(root: Path, *, sync: bool) -> None:
+        tmp = root / "tmp"
+        tmp.write_bytes(b"new")
+        if sync:
+            _sync(tmp)
+        os.link(tmp, root / "name")
+        tmp.unlink()
+
+    def check(root: Path) -> bool:
+        name, tmp = root / "name", root / "tmp"
+        if name.exists() and tmp.exists():
+            assert name.samefile(tmp)
+        return not name.exists() or name.read_bytes() == b"new"
+
+    with pytest.raises(CrashSafetyError, match="power loss") as caught:
+        check_crash_safety(partial(publish, sync=False), check, workdir=tmp_path)
+    assert "hardlink name -> tmp" in str(caught.value)
+    assert "tmp  hard link of name" in str(caught.value)
+    assert "sync tmp" in str(caught.value)
+    report = check_crash_safety(partial(publish, sync=True), check, workdir=tmp_path)
+    assert report.operations == 5 and report.states >= 5
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory sync")
+@pytest.mark.parametrize("kind", ["link", "symlink", "publish"])
+def test_link_publication_done(tmp_path: Path, kind: str) -> None:
+    def run(root: Path, *, sync: bool) -> None:
+        if kind == "symlink":
+            (root / "name").symlink_to("data")
+        else:
+            os.link(root / "data", root / "name")
+        if kind == "publish":
+            (root / "data").unlink()
+        if sync:
+            _sync_dir(root)
+
+    def done(root: Path) -> bool:
+        return (root / "name").read_bytes() == b"old"
+
+    with pytest.raises(CrashSafetyError, match="sync the directory"):
+        check_crash_safety(partial(run, sync=False), _pass, setup=_old, check_done=done, workdir=tmp_path)
+    report = check_crash_safety(partial(run, sync=True), _pass, setup=_old, check_done=done, workdir=tmp_path)
+    assert report.states == (3 if kind == "publish" else 2)
+
+
+def test_backup_before_replace(tmp_path: Path) -> None:
+    def run(root: Path) -> None:
+        (root / "backup").hardlink_to(root / "data")
+        (root / "next").write_bytes(b"new")
+        _sync(root / "next")
+        (root / "next").replace(root / "data")
+
+    def check(root: Path) -> None:
+        data, backup = root / "data", root / "backup"
+        if data.read_bytes() == b"new":
+            assert backup.read_bytes() == b"old" and not backup.samefile(data)
+        else:
+            assert data.read_bytes() == b"old"
+            if backup.exists():
+                assert backup.samefile(data)
+
+    assert check_crash_safety(run, check, setup=_old, workdir=tmp_path).operations == 5
+
+
+@pytest.mark.parametrize("unlink", [False, True])
+def test_write_and_sync_different_names(tmp_path: Path, unlink: bool) -> None:
+    def setup(root: Path) -> None:
+        (root / "a").mkdir()
+        (root / "a/z").write_bytes(b"old")
+        (root / "a-b").hardlink_to(root / "a/z")
+
+    def run(root: Path, *, sync: bool) -> None:
+        (root / "a/z").write_bytes(b"new")
+        if sync:
+            _sync(root / "a-b")
+        if not unlink:
+            return
+        (root / "a/z").unlink()
+        with (root / "a-b").open("ab") as out:
+            out.write(b"!")
+        if sync:
+            _sync(root / "a-b")
+
+    def check(root: Path) -> None:
+        first, other = root / "a-b", root / "a/z"
+        assert first.is_file()
+        if other.exists():
+            assert first.samefile(other) and first.read_bytes() == other.read_bytes()
+
+    def done(root: Path) -> bool:
+        if unlink:
+            return (root / "a-b").read_bytes() == b"new!"
+        return (root / "a-b").read_bytes() == (root / "a/z").read_bytes() == b"new"
+
+    with pytest.raises(CrashSafetyError, match="check_done"):
+        check_crash_safety(partial(run, sync=False), check, setup=setup, check_done=done, workdir=tmp_path)
+    result = check_crash_safety(
+        partial(run, sync=True), check, setup=setup, check_done=done, workdir=tmp_path
+    )
+    assert result.states >= 5
+
+
+@pytest.fixture
+def symlinks(tmp_path: Path) -> None:
+    probe = tmp_path / "probe"
+    try:
+        probe.symlink_to("missing")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlink privilege unavailable")
+        raise
+    probe.unlink()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows infers directory type from an existing target")
+def test_dangling_link_that_later_points_to_directory(tmp_path: Path, symlinks: None) -> None:
+    def run(root: Path) -> None:
+        (root / "s").symlink_to("dir")
+        (root / "dir").mkdir()
+
+    with pytest.raises(InconclusiveError, match="directory flag changed"):
+        check_crash_safety(run, _pass, workdir=tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("mode", ["atomic", "early", "gap"])
+def test_version_switch(tmp_path: Path, symlinks: None, mode: str) -> None:
+    def setup(root: Path) -> None:
+        (root / "v1").write_bytes(b"old")
+        (root / "cur").symlink_to("v1")
+
+    def run(root: Path) -> None:
+        (root / "v2").write_bytes(b"new")
+        if mode != "early":
+            _sync(root / "v2")
+        if mode == "gap":
+            (root / "cur").unlink()
+            (root / "cur").symlink_to("v2")
+        else:
+            (root / "cur.tmp").symlink_to("v2")
+            (root / "cur.tmp").replace(root / "cur")
+        if mode == "early":
+            _sync(root / "v2")
+
+    def check(root: Path) -> bool:
+        current = root / "cur"
+        return current.is_symlink() and current.read_bytes() in (b"old", b"new")
+
+    if mode == "atomic":
+        report = check_crash_safety(run, check, setup=setup, workdir=tmp_path)
+        assert report.operations == 5
+        assert not list(tmp_path.iterdir())
+    else:
+        with pytest.raises(CrashSafetyError) as caught:
+            check_crash_safety(run, check, setup=setup, workdir=tmp_path)
+        message = str(caught.value)
+        if mode == "gap":
+            assert "process kill" in message and "cur  missing (before: symlink to v1)" in message
+        else:
+            assert "power loss" in message and "symlink cur.tmp -> v2" in message
+            assert "cur  symlink to v2 (before: symlink to v1)" in message
+
+
+def test_recover_with_both_link_kinds(tmp_path: Path, symlinks: None) -> None:
+    def run(root: Path) -> None:
+        (root / "tmp").write_bytes(b"ok")
+        (root / "unused").symlink_to("does-not-exist")
+        (root / "unused").unlink()
+
+    def recover(root: Path) -> None:
+        tmp, alias = root / "tmp", root / "saved"
+        if tmp.exists() and tmp.read_bytes() == b"ok" and not alias.exists():
+            alias.hardlink_to(tmp)
+            (root / "pointer").symlink_to("saved")
+
+    def check(root: Path) -> None:
+        if (root / "saved").exists():
+            assert (root / "saved").samefile(root / "tmp")
+            assert (root / "saved").read_bytes() == b"ok"
+
+    # A kill leaves the unsynced bytes visible to recover. Only a second power
+    # loss can expose a damaged file under the name recover published.
+    with pytest.raises(CrashSafetyError, match="during recovery") as caught:
+        check_crash_safety(run, check, recover=recover, workdir=tmp_path)
+    assert "process kill after step" in str(caught.value)
+    assert "hardlink saved -> tmp" in str(caught.value)
+
+
+@pytest.mark.parametrize("symbolic", [True, False])
+def test_materialise_link_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symbolic: bool) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("links unavailable")
+
+    monkeypatch.setattr(os, "symlink" if symbolic else "link", fail)
+    value = SymlinkTo("a", False) if symbolic else HardLinkTo("a")
+    with pytest.raises(InconclusiveError, match="recreate.*links unavailable"):
+        _runner._materialise(tmp_path, {"a": b"data", "b": value})
+    assert not list(tmp_path.iterdir())

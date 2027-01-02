@@ -9,12 +9,18 @@ This document defines exactly which disk states halfwrite tests. The implementat
 | Kind | Operations |
 | --- | --- |
 | data (belong to one file) | `Write`, `Truncate` |
-| metadata (change directory entries) | `Link` (create a file or directory), `Unlink` (remove a file or directory), `Rename` |
+| metadata (change directory entries) | `Link` (create a file or directory), `HardLink` (give a file another name), `Symlink` (create a symbolic link), `Unlink` (remove a file or directory), `Rename` |
 | barriers | `SyncFile`, `SyncDir`, `SyncAll` |
 
 `run` may use several threads. Each operation and its record are one indivisible step, so the numbering is the order in which the operations really took effect. Only this observed order is examined, not other orders in which the threads could have run. All threads that `run` started or that changed files must have finished when it returns, otherwise the result is inconclusive.
 
 Data that is still in a Python buffer has not reached the operating system, so it is not an operation until it is flushed.
+
+### Links
+
+Data belongs to the file, not to its name: all hard links of a file show the same content in every state, and syncing the file through one name makes the data durable for all. Removing one name leaves the others. Renaming one name of a file over another one does nothing on POSIX systems and removes the source on Windows; what really happened is recorded.
+
+A symbolic link is a directory entry with a target that never changes, and both become durable together. Renaming or removing it does not affect its target. Only relative targets without `..` are supported. They cannot leave `root`, so a state means the same in every directory.
 
 ## Model `kill`: the process dies, the system survives
 
@@ -71,7 +77,7 @@ If `recover(root)` is given, every state is judged by running `recover` in it an
 
 ## Distinct states
 
-Two states are the same if the directory trees reachable from `root` are equal: same paths, same kinds, same contents. Each distinct state is checked once, reported with the fewest lost operations that produce it, then the earliest crash point.
+Two states are the same if the directory trees reachable from `root` are equal: same paths, same kinds, same contents, the same link targets, and the same names belonging to one file. Each distinct state is checked once, reported with the fewest lost operations that produce it, then the earliest crash point.
 
 `max_states` covers the states after both crashes together. If there are more distinct states than `max_states` and none of those examined fails, the result is *inconclusive*, never a pass. To make the examined ones count, the states without losses come first, then those in which all pending operations of every file, or of one file, are lost or persisted as size only, then all others. A failure found in this case is the first one in that order, not necessarily the simplest one.
 

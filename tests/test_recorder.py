@@ -8,6 +8,7 @@ import mmap
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,9 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from io import open as early_open
+from os import link as early_link
 from os import replace as early_replace
+from os import symlink as early_symlink
 from os import write as early_write
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -30,10 +33,15 @@ from hypothesis import strategies as st
 
 from halfwrite import _recorder
 from halfwrite._errors import UnsupportedOperationError, UntrackedIOError
+from halfwrite._model import apply_ops
 from halfwrite._ops import (
+    HardLink,
+    HardLinkTo,
     Link,
     Op,
     Rename,
+    Symlink,
+    SymlinkTo,
     SyncAll,
     SyncDir,
     SyncFile,
@@ -42,7 +50,7 @@ from halfwrite._ops import (
     Write,
 )
 from halfwrite._recorder import record
-from halfwrite._recorder_tree import replay
+from halfwrite._recorder_tree import initial, replay, snapshot
 
 _BINARY = getattr(os, "O_BINARY", 0)
 _posix = pytest.mark.skipif(os.name != "posix", reason="POSIX descriptors")
@@ -580,24 +588,173 @@ def test_boundary(tmp_path: Path, inbound: bool) -> None:
         record(root, lambda _: os.replace(src, dst))
 
 
-@pytest.mark.parametrize("setup", [True, False])
-@pytest.mark.parametrize("symlink", [True, False])
-def test_links(tmp_path: Path, setup: bool, symlink: bool) -> None:
-    source = tmp_path / "data"
-    source.touch()
+@pytest.fixture
+def symlinks(tmp_path: Path) -> None:
+    probe = tmp_path / "probe"
+    try:
+        probe.symlink_to("missing")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlink privilege unavailable")
+        raise
+    probe.unlink()
 
-    def link() -> None:
-        try:
-            (os.symlink if symlink else os.link)(source, tmp_path / "alias")
-        except OSError as exc:
-            if symlink and getattr(exc, "winerror", None) == 1314:
-                pytest.skip("symlink privilege unavailable")
-            raise
+
+@pytest.mark.parametrize("setup", [True, False])
+def test_link_order_and_identity(tmp_path: Path, setup: bool) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a/z").write_bytes(b"data")
+
+    def link(root: Path) -> None:
+        early_link(src=root / "a/z", dst=root / "a-b", follow_symlinks=False)
 
     if setup:
-        link()
-    with pytest.raises(UnsupportedOperationError, match="link"):
-        record(tmp_path, lambda _: None if setup else link())
+        link(tmp_path)
+    result = record(tmp_path, lambda root: None if setup else link(root))
+    if setup:
+        assert result.dirs[0]["a-b"] == result.dirs[result.dirs[0]["a"]]["z"]
+    else:
+        assert result.ops == (HardLink(0, "a-b", 2),)
+        assert result.ops[0].src_path == "a/z"
+    expected = {"a": None, "a-b": b"data", "a/z": HardLinkTo("a-b")}
+    assert replay(result) == apply_ops(result, len(result.ops)) == snapshot(tmp_path, []) == expected
+
+
+@pytest.mark.parametrize("setup", [True, False])
+@pytest.mark.parametrize("target", ["absolute", "../escape", "ok/../still-inside", "C:drive"])
+def test_unsupported_targets(tmp_path: Path, symlinks: None, setup: bool, target: str) -> None:
+    def link(root: Path) -> None:
+        early_symlink(src=str(root / "file") if target == "absolute" else target, dst=root / "s")
+
+    if setup:
+        link(tmp_path)
+    with pytest.raises(UnsupportedOperationError, match="symlink.*relative"):
+        record(tmp_path, lambda root: None if setup else (link(root), (root / "s").unlink()))
+
+
+def test_unreadable_or_empty_symlink(tmp_path: Path, symlinks: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(UnsupportedOperationError, match="empty.*relative"):
+        record(tmp_path, lambda root: os.symlink("", root / "x"))
+
+    original = os.readlink
+
+    def unreadable(path: Path) -> str:
+        if path != tmp_path / "s":
+            return original(path)
+        raise OSError("cannot read target")
+
+    (tmp_path / "s").symlink_to("absent")
+    monkeypatch.setattr(os, "readlink", unreadable)
+    with pytest.raises(UnsupportedOperationError, match="cannot read symlink.*relative"):
+        record(tmp_path, lambda _: None)
+
+
+@pytest.mark.parametrize("inbound", [False, True])
+@pytest.mark.parametrize("setup", [False, True])
+def test_external_hard_link(tmp_path: Path, inbound: bool, setup: bool) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    src, dst = tmp_path / "outside", root / "inside"
+    if not inbound:
+        src, dst = dst, src
+    src.touch()
+    if setup:
+        os.link(src, dst)
+    with pytest.raises(UnsupportedOperationError, match="link.*root"):
+        record(root, lambda _: None if setup else (os.link(src, dst), dst.unlink()))
+
+
+def test_missing_inode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    file = tmp_path / "f"
+    file.touch()
+    original = Path.lstat
+    monkeypatch.setattr(
+        Path, "lstat", lambda p: SimpleNamespace(st_mode=file.stat().st_mode, st_ino=0, st_nlink=2)
+        if p == file else original(p)
+    )
+    with pytest.raises(UnsupportedOperationError, match="inode.*hard link"):
+        record(tmp_path, lambda _: None)
+
+
+@_windows
+def test_junction(tmp_path: Path) -> None:
+    import _winapi
+
+    (tmp_path / "dir").mkdir()
+    _winapi.CreateJunction(str(tmp_path / "dir"), str(tmp_path / "junction"))
+    with pytest.raises(UnsupportedOperationError, match="reparse point"):
+        record(tmp_path, lambda _: None)
+
+
+@pytest.mark.parametrize("setup", [False, True])
+def test_hard_link_of_symlink(tmp_path: Path, symlinks: None, setup: bool) -> None:
+    (tmp_path / "f").touch()
+    (tmp_path / "s").symlink_to("f")
+
+    def link(root: Path) -> None:
+        os.link(root / "s", root / "alias", follow_symlinks=False)
+
+    if setup:
+        link(tmp_path)
+    with pytest.raises(UnsupportedOperationError, match="hard link of symlink"):
+        record(tmp_path, lambda root: None if setup else link(root))
+
+
+@pytest.mark.parametrize("kind", ["link", "symlink"])
+def test_link_bypass(tmp_path: Path, request: pytest.FixtureRequest, kind: str) -> None:
+    if kind == "symlink":
+        request.getfixturevalue("symlinks")
+    (tmp_path / "f").touch()
+    bypass = getattr(os, kind)
+
+    def run(root: Path) -> None:
+        bypass("f" if kind == "symlink" else root / "f", root / "new")
+        (root / "new").unlink()
+
+    with pytest.raises(UnsupportedOperationError, match=f"os.{kind} outside recorder"):
+        record(tmp_path, run)
+
+
+@_posix
+@pytest.mark.parametrize("argument", ["src_dir_fd", "dst_dir_fd", "dir_fd"])
+def test_link_dir_fd(tmp_path: Path, symlinks: None, argument: str) -> None:
+    (tmp_path / "f").touch()
+
+    def run(root: Path) -> None:
+        fd = os.open(root, os.O_RDONLY)
+        try:
+            if argument == "dir_fd":
+                os.symlink("f", "alias", dir_fd=fd)
+            elif argument == "src_dir_fd":
+                os.link("f", root / "alias", src_dir_fd=fd)
+            else:
+                os.link(root / "f", "alias", dst_dir_fd=fd)
+        finally:
+            os.close(fd)
+
+    with pytest.raises(UnsupportedOperationError, match="link dir_fd.*absolute"):
+        record(tmp_path, run)
+
+
+def test_trailing_separator(tmp_path: Path, symlinks: None) -> None:
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "s").symlink_to("dir", target_is_directory=True)
+
+    def run(root: Path) -> None:
+        try:
+            os.rmdir(str(root / "s") + os.sep)
+        except OSError:
+            pass
+
+    with pytest.raises(UnsupportedOperationError, match="trailing separator"):
+        record(tmp_path, run)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="O_PATH")
+def test_open_link_itself(tmp_path: Path, symlinks: None) -> None:
+    (tmp_path / "s").symlink_to("missing")
+    with pytest.raises(UnsupportedOperationError, match="O_NOFOLLOW"):
+        record(tmp_path, lambda root: os.close(os.open(root / "s", os.O_PATH | os.O_NOFOLLOW)))
 
 
 @_windows
@@ -2422,3 +2579,141 @@ def test_race_pending_untracked_write(tmp_path: Path, monkeypatch: pytest.Monkey
         finally:
             join(3)
             done.result(0)
+
+
+@pytest.mark.parametrize("case_only", [False, True])
+def test_same_file_replace_with_sibling(tmp_path: Path, case_only: bool) -> None:
+    (tmp_path / "Name").write_bytes(b"both")
+    (tmp_path / "Alias").hardlink_to(tmp_path / "Name")
+    insensitive = (tmp_path / "name").exists()
+    if case_only and not insensitive:
+        pytest.skip("case-sensitive volume")
+    dest = "name" if case_only else "alias" if insensitive else "Alias"
+    result = record(
+        tmp_path, lambda root: os.replace(root / "NAME" if insensitive else root / "Name", root / dest)
+    )
+    if case_only:
+        assert result.ops == (Rename(0, "Name", 0, "name"),)
+        assert replay(result) == {"Alias": b"both", "name": HardLinkTo("Alias")}
+    elif os.name == "nt":
+        assert result.ops == (Rename(0, "Name", 0, dest, replaced="Alias" if insensitive else ""),)
+        assert replay(result) == {dest: b"both"}
+    else:
+        assert result.ops == ()
+        assert replay(result) == {"Alias": b"both", "Name": HardLinkTo("Alias")}
+
+
+@pytest.mark.parametrize("replace_name", [True, False])
+@pytest.mark.parametrize("symbolic", [True, pytest.param(False, marks=_posix)])
+def test_open_alias_survives_removal(
+    tmp_path: Path, replace_name: bool, symbolic: bool, symlinks: None
+) -> None:
+    (tmp_path / "b").write_bytes(b"one")
+    if symbolic:
+        (tmp_path / "a").symlink_to("b")
+    else:
+        (tmp_path / "a").hardlink_to(tmp_path / "b")
+    (tmp_path / "c").write_bytes(b"two")
+
+    def run(root: Path) -> None:
+        with (root / "a").open("r+b", buffering=0) as stream:
+            if replace_name:
+                (root / "c").replace(root / "a")
+            else:
+                (root / "a").unlink()
+            stream.write(b"new")
+            os.fsync(stream.fileno())
+
+    result = record(tmp_path, run)
+    node = result.dirs[0]["b"]
+    assert result.ops[-2:] == (Write(node, 0, b"new"), SyncFile(node))
+    assert [op.path for op in result.ops[-2:]] == ["b", "b"]
+    assert replay(result) == {"b": b"new", "a" if replace_name else "c": b"two"}
+
+
+def test_symlink_operations_through_parent(tmp_path: Path, symlinks: None) -> None:
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "current").symlink_to("dir", target_is_directory=True)
+    (tmp_path / "broken").symlink_to("absent")
+
+    def run(root: Path) -> None:
+        via = root / "current"
+        (via / "data").write_bytes(b"abc")
+        early_symlink("data", via / "pointer")
+        os.truncate(via / "pointer", 2)
+        (via / "alias").hardlink_to(via / "data")
+        (via / "pointer").replace(via / "alias")
+        (via / "alias").unlink()
+        (via / "sub").mkdir()
+        (via / "sub").rmdir()
+        (root / "broken").rename(root / "moved")
+        (root / "moved").unlink()
+        via.rename(root / "retired")
+        (root / "retired").unlink()
+
+    result = record(tmp_path, run)
+    assert result.symlinks == {1: ("absent", False), 2: ("dir", os.name == "nt")}
+    assert result.ops[2:7] == (
+        Symlink(3, "pointer", 5, "data", False),
+        Truncate(4, 2),
+        HardLink(3, "alias", 4),
+        Rename(3, "pointer", 3, "alias"),
+        Unlink(3, "alias"),
+    )
+    assert replay(result) == {"dir": None, "dir/data": b"ab"}
+
+
+def test_copy_and_remove_link_tree(tmp_path: Path, symlinks: None) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "f").write_bytes(b"old")
+    (src / "s").symlink_to("f")
+    (src / "broken").symlink_to("missing")
+    (src / "nested").mkdir()
+    (src / "d").symlink_to("nested", target_is_directory=True)
+
+    def run(root: Path) -> None:
+        shutil.copytree(root / "src", root / "dst", symlinks=True)
+        shutil.rmtree(root / "src")
+        (root / "dst/s").write_bytes(b"new")
+
+    result = record(tmp_path, run)
+    attrs = getattr((tmp_path / "dst/d").lstat(), "st_file_attributes", 0)
+    assert replay(result) == {
+        "dst": None,
+        "dst/f": b"new",
+        "dst/s": SymlinkTo("f", False),
+        "dst/broken": SymlinkTo("missing", False),
+        "dst/nested": None,
+        "dst/d": SymlinkTo("nested", bool(attrs & stat.FILE_ATTRIBUTE_DIRECTORY)),
+    }
+
+
+def test_threaded_link_prefixes(tmp_path: Path, symlinks: None) -> None:
+    (tmp_path / "seed").write_bytes(b"shared")
+    (tmp_path / "pointer").symlink_to("seed")
+    start, _ = initial(snapshot(tmp_path, []))
+    ops: list[Op] = []
+    barrier = threading.Barrier(4)
+
+    def on_op(k: int, op: Op) -> None:
+        ops.append(op)
+        issues: list[str] = []
+        prefix = replace(start, ops=tuple(ops))
+        assert snapshot(tmp_path, issues) == apply_ops(prefix, k) == replay(prefix)
+        assert not issues
+
+    def worker(i: int) -> None:
+        barrier.wait()
+        alias = tmp_path / f"a{i}"
+        alias.hardlink_to(tmp_path / "seed")
+        (tmp_path / f"s{i}").symlink_to(alias.name)
+        alias.unlink()
+
+    def run(root: Path) -> None:
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(worker, range(4)))
+
+    result = record(tmp_path, run, on_op=on_op)
+    assert result.threads == 4
+    assert len(result.ops) == 12 and result.ops == tuple(ops)

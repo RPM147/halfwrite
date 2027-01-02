@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Hard links are followed: backups with `os.link`, and publishing a file without overwriting another one.
+- Symbolic links with a relative target are followed: for example switching `current` from one version to the next. Absolute targets and targets with `..` stay inconclusive.
+- The message for untracked changes says what to do about `numpy.save` and other native code.
+
 ## 0.4.0
 
 - New argument `recover`: what your application does when it starts again. It runs before every check, and is itself tested with a second crash during or after it.

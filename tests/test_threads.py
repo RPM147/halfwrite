@@ -8,12 +8,13 @@ import os
 import random
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 
 from halfwrite import CrashSafetyError, check_crash_safety
 from halfwrite._model import apply_ops
-from halfwrite._ops import Recording, Rename, SyncFile, Write
+from halfwrite._ops import Rename, SyncFile, Write
 from halfwrite._recorder import record
 from halfwrite._recorder_tree import initial, snapshot
 
@@ -26,7 +27,7 @@ def record_and_compare(root, run):
     def on_op(k, op):
         ops.append(op)
         assert len(ops) == k
-        expected = apply_ops(Recording(start.files, start.dirs, tuple(ops)), k)
+        expected = apply_ops(replace(start, ops=tuple(ops)), k)
         actual = snapshot(root, [])
         if actual != expected:
             wrong.append((k, op))

@@ -15,14 +15,27 @@ from pathlib import Path
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from test_model_oracle import contents, directories_after, durable_metadata, is_metadata, persist_all, trees
+from test_model_oracle import (
+    all_symlinks,
+    contents,
+    directories_after,
+    durable_metadata,
+    is_metadata,
+    persist_all,
+    trees,
+)
+from test_threads import record_and_compare
 
 from halfwrite import CrashSafetyError, check_crash_safety
-from halfwrite._ops import Truncate, Write
+from halfwrite._ops import HardLinkTo, SymlinkTo, Truncate, Write
 from halfwrite._recorder import record
 
 NT = os.name == "nt"
 NAMES = ["a", "b", "d/a"]
+
+
+def free(path):
+    return path.parent.is_dir() and not os.path.lexists(path)
 
 
 def step(root, action):
@@ -30,24 +43,30 @@ def step(root, action):
     kind, name, *more = action
     path = root / name
     if kind == "create":
-        if path.parent.is_dir() and not path.exists():
+        if path.parent.is_dir() and not os.path.lexists(path):
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR))
     elif kind == "mkdir":
-        if not path.exists():
+        if not os.path.lexists(path):
             path.mkdir()
     elif kind == "rename":
         target = root / more[0]
-        if path.is_file() and target.parent.is_dir() and name != more[0]:
+        if os.path.lexists(path) and target.parent.is_dir() and name != more[0]:
             os.replace(path, target)
+    elif kind == "unlink":
+        if os.path.lexists(path):
+            path.unlink()
+    elif kind == "hardlink":
+        if path.is_file() and not path.is_symlink() and free(root / more[0]):
+            os.link(path, root / more[0])
+    elif kind == "symlink":
+        if free(path):
+            os.symlink(more[0], path)
     elif kind == "syncdir":
         if not NT and path.is_dir():
             fd = os.open(path, os.O_RDONLY)
             os.fsync(fd)
             os.close(fd)
     elif path.is_file():
-        if kind == "unlink":
-            path.unlink()
-            return
         fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
         try:
             if kind == "fsync":
@@ -62,6 +81,7 @@ def step(root, action):
 
 
 INITIAL = [(), (("a", b"old"),), (("a", b"old"), ("b", b"new")), (("d", None), ("d/a", b"q"))]
+INITIAL += [(("a", b"old"), ("b", HardLinkTo("a"))), (("a", b"old"), ("b", SymlinkTo("a", False)))]
 
 
 @st.composite
@@ -76,6 +96,7 @@ def programs(draw):
         for _ in range(count):
             kinds = ["create", "create"] if len(files) < 2 else []
             kinds += ["write"] * 4 + ["fsync", "rename", "rename", "unlink", "truncate"] if files else []
+            kinds += ["hardlink", "hardlink", "symlink"] if 0 < len(files) < 3 else []
             kinds += ["syncdir"] if folder else ["syncdir", "mkdir"]
             kind = draw(st.sampled_from(kinds))
             usable = NAMES if folder else NAMES[:2]
@@ -93,6 +114,15 @@ def programs(draw):
                 files.discard(name)
                 files.add(target)
                 yield kind, name, target
+            elif kind == "hardlink":
+                target = draw(st.sampled_from([x for x in usable if x != name]))
+                files.add(target)
+                yield kind, name, target
+            elif kind == "symlink":
+                # Inside d the target "a" is d/a, perhaps the link itself.
+                name = draw(st.sampled_from(usable))
+                files.add(name)
+                yield kind, name, draw(st.sampled_from(["a", "b"]))
             elif kind == "mkdir":
                 folder = True
                 yield kind, "d"
@@ -115,9 +145,30 @@ def intact(path):
 
 
 def snapshot(root):
-    return frozenset(
-        (p.relative_to(root).as_posix(), None if p.is_dir() else p.read_bytes()) for p in root.rglob("*")
-    )
+    found, first = [], {}
+    for name, path in sorted((p.relative_to(root).as_posix(), p) for p in root.rglob("*")):
+        if path.is_symlink():
+            entry = SymlinkTo(os.readlink(path), False)
+        elif path.is_dir():
+            entry = None
+        else:
+            info = path.stat()
+            original = first.setdefault((info.st_dev, info.st_ino), name)
+            entry = path.read_bytes() if original == name else HardLinkTo(original)
+        found.append((name, entry))
+    return frozenset(found)
+
+
+def build(root, tree):
+    for name, data in sorted(tree, key=lambda entry: entry[0]):
+        if data is None:
+            (root / name).mkdir()
+        elif isinstance(data, HardLinkTo):
+            os.link(root / data.path, root / name)
+        elif isinstance(data, SymlinkTo):
+            os.symlink(data.target, root / name)
+        else:
+            (root / name).write_bytes(data)
 
 
 def crashes(rec, models, first, done_from):
@@ -139,7 +190,7 @@ def crashes(rec, models, first, done_from):
         if "power" in models:
             outcomes += [(m, lossy) for m in range(durable_metadata(ops), len(meta) + 1)]
         for m, variants in outcomes:
-            found = set(trees(directories_after(rec, meta[:m]), variants))
+            found = set(trees(directories_after(rec, meta[:m]), variants, all_symlinks(rec)))
             everything |= found
             if done_from is not None and k >= done_from and m >= needed:
                 done |= found
@@ -149,8 +200,7 @@ def crashes(rec, models, first, done_from):
 def expected(tmp, initial, run, recover, models):
     def observe(tree, *functions):
         root = Path(tempfile.mkdtemp(dir=tmp))
-        for name, data in sorted(tree):
-            (root / name).mkdir() if data is None else (root / name).write_bytes(data)
+        build(root, tree)
         rec = record(root, lambda r: [f(r) for f in functions])
         shutil.rmtree(root)
         return rec
@@ -188,8 +238,7 @@ def observed(tmp, initial, run, recover, models):
     checked, done, current = set(), set(), None
 
     def setup(root):
-        for name, data in sorted(initial):
-            (root / name).mkdir() if data is None else (root / name).write_bytes(data)
+        build(root, initial)
 
     def start(root):
         nonlocal current
@@ -255,3 +304,13 @@ def test_the_hint_to_sync_a_directory_appears_only_where_that_is_possible(tmp_pa
         )
     assert "create  done" in str(caught.value)
     assert ("sync the directory" in str(caught.value)) == (not NT)
+
+
+@settings(max_examples=150, deadline=None)
+@given(program=programs())
+def test_every_recorded_prefix_equals_the_real_directory(tmp_path_factory, program):
+    initial, run, recover = program
+    root = tmp_path_factory.mktemp("prefix")
+    build(root, initial)
+    steps = [*run, *(action for action, _ in recover)]
+    record_and_compare(root, lambda path: [step(path, action) for action in steps])

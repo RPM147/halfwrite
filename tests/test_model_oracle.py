@@ -13,7 +13,22 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from halfwrite._model import enumerate_states
-from halfwrite._ops import ROOT, Link, Recording, Rename, SyncAll, SyncDir, SyncFile, Truncate, Unlink, Write
+from halfwrite._ops import (
+    ROOT,
+    HardLink,
+    HardLinkTo,
+    Link,
+    Recording,
+    Rename,
+    Symlink,
+    SymlinkTo,
+    SyncAll,
+    SyncDir,
+    SyncFile,
+    Truncate,
+    Unlink,
+    Write,
+)
 
 
 def directories_after(rec, metadata):
@@ -23,6 +38,8 @@ def directories_after(rec, metadata):
             dirs[op.parent][op.name] = op.node
             if op.is_dir:
                 dirs[op.node] = {}
+        elif isinstance(op, HardLink | Symlink):
+            dirs[op.parent][op.name] = op.node
         elif isinstance(op, Unlink):
             del dirs[op.parent][op.name]
         else:
@@ -89,7 +106,7 @@ def contents(rec, node, done_ops):
 
 
 def is_metadata(op):
-    return isinstance(op, Link | Unlink | Rename)
+    return isinstance(op, Link | HardLink | Symlink | Unlink | Rename)
 
 
 def touched(op):
@@ -108,7 +125,11 @@ def durable_metadata(done_ops):
     return must
 
 
-def trees(dirs, variants):
+def all_symlinks(rec):
+    return {**rec.symlinks, **{op.node: (op.target, op.is_dir) for op in rec.ops if isinstance(op, Symlink)}}
+
+
+def trees(dirs, variants, symlinks):
     """All trees for one directory structure, given the possible contents of each file node."""
     listing = []
 
@@ -119,11 +140,15 @@ def trees(dirs, variants):
                 walk(child, prefix + name + "/")
 
     walk(ROOT, "")
-    files = [(path, node) for path, node in listing if node not in dirs]
-    folders = [(path, None) for path, node in listing if node in dirs]
-    for combo in itertools.product(*(variants(node) for _, node in files)):
-        pairs = [(path, data) for (path, _), data in zip(files, combo, strict=True)]
-        yield frozenset(folders + pairs)
+    fixed = [(path, None) for path, node in listing if node in dirs]
+    fixed += [(path, SymlinkTo(*symlinks[node])) for path, node in listing if node in symlinks]
+    files = {}
+    for path, node in sorted(listing):
+        if node not in dirs and node not in symlinks:
+            files.setdefault(node, []).append(path)
+    fixed += [(path, HardLinkTo(names[0])) for names in files.values() for path in names[1:]]
+    for combo in itertools.product(*map(variants, files)):
+        yield frozenset(fixed + [(names[0], data) for names, data in zip(files.values(), combo, strict=True)])
 
 
 def brute_force(rec, models, metadata_durable_at_end):
@@ -138,13 +163,14 @@ def brute_force(rec, models, metadata_durable_at_end):
                 own = [op for op in ops if isinstance(op, Write | Truncate) and op.node == node]
                 return {persist_all(rec.files.get(node, b""), own)}
 
-            found = set(trees(directories_after(rec, meta), exact))
+            found = set(trees(directories_after(rec, meta), exact, all_symlinks(rec)))
             everything |= found
             if k == n:
                 done |= found
         if "power" in models:
             for m in range(durable_metadata(ops), len(meta) + 1):
-                found = set(trees(directories_after(rec, meta[:m]), lambda x, ops=ops: contents(rec, x, ops)))
+                layout = directories_after(rec, meta[:m])
+                found = set(trees(layout, lambda x, ops=ops: contents(rec, x, ops), all_symlinks(rec)))
                 everything |= found
                 if k == n and (m == len(meta) or not metadata_durable_at_end):
                     done |= found
@@ -155,7 +181,7 @@ def brute_force(rec, models, metadata_durable_at_end):
 def recordings(draw):
     dirs = {ROOT: {}}
     files = {}
-    names = ["a", "b", "c"]
+    names = ["a", "b", "c", "d-"]  # "d-" sorts between "d" and "d/a"
     fresh = itertools.count(1)
     if draw(st.booleans()):
         node = next(fresh)
@@ -165,7 +191,14 @@ def recordings(draw):
         node = next(fresh)
         dirs[ROOT]["d"] = node
         dirs[node] = {}
-    initial = Recording(dict(files), {k: dict(v) for k, v in dirs.items()}, ())
+    symlinks = {}
+    if files and draw(st.booleans()):
+        dirs[draw(st.sampled_from(sorted(dirs)))]["b"] = 1  # a second name of the first file
+    if draw(st.booleans()):
+        node = next(fresh)
+        dirs[ROOT]["c"] = node
+        symlinks[node] = ("a", False)
+    initial = Recording(dict(files), {k: dict(v) for k, v in dirs.items()}, (), symlinks=symlinks)
     live_files = set(files)
     ops = []
 
@@ -174,8 +207,8 @@ def recordings(draw):
 
     for _ in range(draw(st.integers(0, 8))):
         kind = draw(st.sampled_from(
-            ["link", "link", "write", "write", "write", "write", "truncate", "fsync", "fsync",
-             "unlink", "rename", "rename", "mkdir", "syncdir", "syncall"]))
+            ["link", "link", "hardlink", "hardlink", "symlink", "write", "write", "write", "write",
+             "truncate", "fsync", "fsync", "unlink", "rename", "rename", "mkdir", "syncdir", "syncall"]))
         parent = draw(st.sampled_from(sorted(dirs)))
         if kind in ("link", "mkdir"):
             free = [x for x in names if x not in dirs[parent]]
@@ -187,6 +220,18 @@ def recordings(draw):
                 else:
                     live_files.add(node)
                 ops.append(Link(parent, name, node, kind == "mkdir"))
+        elif kind in ("hardlink", "symlink"):
+            free = [x for x in names if x not in dirs[parent]]
+            # Only a file that still has a name can get another one.
+            named = sorted({c for entries in dirs.values() for c in entries.values() if c in live_files})
+            if free and kind == "symlink":
+                node, name = next(fresh), draw(st.sampled_from(free))
+                dirs[parent][name] = node
+                ops.append(Symlink(parent, name, node, draw(st.sampled_from(["a", "d"])), False))
+            elif free and named:
+                node, name = draw(st.sampled_from(named)), draw(st.sampled_from(free))
+                dirs[parent][name] = node
+                ops.append(HardLink(parent, name, node))
         elif kind in ("write", "truncate", "fsync"):
             if live_files:
                 node = draw(st.sampled_from(sorted(live_files)))
@@ -211,7 +256,8 @@ def recordings(draw):
                 target = draw(st.sampled_from(sorted(dirs)))
                 new = draw(st.sampled_from(names))
                 old = dirs[target].get(new)
-                if old == node or node in dirs and is_ancestor(node, target):
+                # Renaming one name of a file over another one removes the source on Windows.
+                if (parent, name) == (target, new) or node in dirs and is_ancestor(node, target):
                     continue
                 if old is not None and ((old in dirs) != (node in dirs) or dirs.get(old)):
                     continue
@@ -233,7 +279,7 @@ def recordings(draw):
             ops.append(SyncDir(parent))
         else:
             ops.append(SyncAll())
-    return Recording(initial.files, initial.dirs, tuple(ops))
+    return Recording(initial.files, initial.dirs, tuple(ops), symlinks=symlinks)
 
 
 @settings(max_examples=1500, deadline=None)
@@ -285,7 +331,8 @@ def explained(rec, k, lost):
             else:
                 assert reason == "lost"
             files[op.node] = content
-    return frozenset(next(trees(directories_after(rec, meta), lambda node: [files.get(node, b"")])))
+    layout = directories_after(rec, meta)
+    return frozenset(next(trees(layout, lambda node: [files.get(node, b"")], all_symlinks(rec))))
 
 
 @settings(max_examples=600, deadline=None)

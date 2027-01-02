@@ -13,10 +13,11 @@ import stat
 import sys
 import threading
 import time
+import unicodedata
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import wraps
 from importlib import import_module
 from pathlib import Path
@@ -26,10 +27,12 @@ from urllib.parse import unquote_to_bytes
 
 from ._errors import UnsupportedOperationError, UntrackedIOError
 from ._ops import (
+    HardLink,
     Link,
     Op,
     Recording,
     Rename,
+    Symlink,
     SyncAll,
     SyncDir,
     SyncFile,
@@ -37,14 +40,15 @@ from ._ops import (
     Unlink,
     Write,
 )
-from ._recorder_tree import diagnostic, initial, replay, snapshot
+from ._recorder_tree import diagnostic, initial, read_symlink, reparse, replay, snapshot
 
 _original_open = builtins.open
 _lseek = os.lseek
 _OS = (
     "chdir fchdir open close lseek read readinto readv preadv write writev pwrite pwritev "
     "ftruncate truncate fsync fdatasync sync "
-    "replace rename unlink remove rmdir mkdir dup dup2 posix_fallocate sendfile copy_file_range splice"
+    "replace rename unlink remove rmdir mkdir link symlink dup dup2 "
+    "posix_fallocate sendfile copy_file_range splice"
 ).split()
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC
 _SYNC = getattr(os, "O_SYNC", 0) | getattr(os, "O_DSYNC", 0)
@@ -125,6 +129,37 @@ def _windows_device(path: Path) -> bool:
     )
 
 
+def _spelling(path: Path) -> Path:
+    """Find the stored last component without following a link, even a dangling one."""
+    if os.name != "nt" and sys.platform != "darwin":
+        return path
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    names = os.listdir(path.parent)
+    if path.name in names:
+        return path
+
+    def folded(name: str) -> str:
+        return unicodedata.normalize("NFD", name).casefold()
+
+    # Identity alone cannot distinguish multiple hard links in this directory.
+    matches = []
+    for name in names:
+        candidate = path.parent / name
+        try:
+            if os.path.samestat(info, candidate.lstat()):
+                matches.append(candidate)
+        except OSError:
+            continue
+    if len(matches) != 1 or (sys.platform == "darwin" and stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+        matches = [p for p in matches if folded(p.name) == folded(path.name)]
+    if len(matches) != 1:
+        raise OSError(f"cannot recover stored spelling of {path}")
+    return matches[0]
+
+
 def _stored(path: Path) -> Path:
     # realpath expands Windows short names. On case-insensitive POSIX volumes
     # it preserves the spelling supplied by the caller.
@@ -147,17 +182,7 @@ def _stored(path: Path) -> Path:
         for part in resolved.parts[1:]:
             child = current / part
             try:
-                if child.exists() and part not in os.listdir(current):
-                    for candidate in current.iterdir():
-                        try:
-                            if not candidate.is_symlink() and candidate.samefile(child):
-                                child = candidate
-                                break
-                        except OSError:
-                            # A dangling or inaccessible sibling says nothing about child.
-                            continue
-                    else:
-                        raise OSError(f"cannot recover stored spelling of {child}")
+                child = _spelling(child)
             except PermissionError:
                 # macOS temp directories can have search-only ancestors.
                 pass
@@ -176,7 +201,10 @@ class _Recorder:
         self.on_op = on_op
         self.issues: list[str] = []
         self.ops: list[Op] = []
-        self.start, self.nodes = initial(snapshot(root, self.issues))
+        tree = snapshot(root, self.issues)
+        if self.issues:
+            raise UnsupportedOperationError(diagnostic("\n".join(self.issues)))
+        self.start, self.nodes = initial(tree)
         self.paths = {node: path for path, node in self.nodes.items()}
         self.fds: dict[int, _Descriptor] = {}
         self.detached: dict[tuple[int, int], str] = {}
@@ -225,7 +253,7 @@ class _Recorder:
         if stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode):
             if info.st_nlink:
                 for name in self.nodes:
-                    if os.path.samestat(info, os.stat(self.root / name)):
+                    if os.path.samestat(info, os.lstat(self.root / name)):
                         return name
             return self.detached.get((info.st_dev, info.st_ino))
         return None
@@ -256,19 +284,26 @@ class _Recorder:
         *,
         call: str | None = None,
         pending: list[str] | None = None,
+        follow: bool = True,
     ) -> str | None:
         try:
             if isinstance(value, int):
                 return self._fd_path(value)
-            path = Path(os.fsdecode(value))
+            raw = os.fsdecode(value)
+            path = Path(raw)
             if dir_fd is not None and not path.is_absolute():
                 path = self._directory(dir_fd) / path
             if os.name == "nt" and _windows_device(path):
                 return None
-            resolved = _stored(path)
+            if follow or not path.name or path.name == "..":
+                resolved = _stored(path)
+            else:
+                resolved = _spelling(_stored(path.parent) / path.name)
             if not resolved.is_absolute():
                 raise ValueError("expected absolute path")
             if resolved.is_relative_to(self.root):
+                if not follow and raw.endswith((os.sep, os.altsep or os.sep)) and resolved.is_symlink():
+                    self.issues.append(f"{call}: symlink {raw}; omit the trailing separator")
                 return "/".join(resolved.relative_to(self.root).parts)
             return None
         except (ValueError, TypeError, OSError, RuntimeError, OverflowError, AttributeError) as exc:
@@ -302,17 +337,41 @@ class _Recorder:
             self.issues.append(f"{call}: unknown path {self.root / path}")
         return node
 
-    def link(self, path: str, is_dir: bool) -> int | None:
+    def link(
+        self, path: str, is_dir: bool = False, *, src: str | None = None, symlink: bool = False
+    ) -> int | None:
         parent, _, name = path.rpartition("/")
         directory = self.node(parent, "create")
         if directory is None or not name or path in self.nodes:
             self.issues.append(f"create: unexpected entry {self.root / path}")
             return None
+        if src is not None:
+            existing = self.node(src, "os.link")
+            if existing is None:
+                return None
+            self.nodes[path] = existing
+            self.emit(HardLink(directory, name, existing, path, src))
+            return existing
         node = len(self.paths)
         self.nodes[path] = node
         self.paths[node] = path
-        self.emit(Link(directory, name, node, is_dir, path))
+        if symlink:
+            entry = self.root / path
+            try:
+                link = read_symlink(entry, entry.lstat())
+            except (OSError, UntrackedIOError) as exc:
+                self.issues.append(f"os.symlink: {exc}; use a readable relative target")
+                return None
+            self.emit(Symlink(directory, name, node, link.target, link.is_dir, path))
+        else:
+            self.emit(Link(directory, name, node, is_dir, path))
         return node
+
+    def forget(self, path: str) -> None:
+        node = self.nodes.pop(path)
+        if self.paths[node] == path:
+            # Keep the last name for descriptors on a now detached file.
+            self.paths[node] = next((p for p, n in self.nodes.items() if n == node), path)
 
     def metadata(self, call: str, src: str, dst: str | None = None, before: str | None = None) -> None:
         if not src or dst == "":
@@ -326,7 +385,7 @@ class _Recorder:
         if directory is None or self.node(src, call) is None:
             return
         if dst is None:
-            del self.nodes[src]
+            self.forget(src)
             self.emit(Unlink(directory, name, src))
         elif src != dst:
             target, _, leaf = dst.rpartition("/")
@@ -334,9 +393,10 @@ class _Recorder:
             if other is None:
                 return
             replaced = ""
-            if before and before != src and before != dst and before in self.nodes:
-                replaced = before.rpartition("/")[2]
-                del self.nodes[before]
+            if before and before != src and before in self.nodes:
+                if before != dst:
+                    replaced = before.rpartition("/")[2]
+                self.forget(before)
             for path in list(self.nodes):
                 if path == src or path.startswith(src + "/"):
                     node = self.nodes.pop(path)
@@ -450,7 +510,7 @@ class _Recorder:
                 )
 
     def finish(self) -> Recording:
-        result = Recording(self.start.files, self.start.dirs, tuple(self.ops), max(1, len(self.threads)))
+        result = replace(self.start, ops=tuple(self.ops), threads=max(1, len(self.threads)))
         actual = snapshot(self.root, self.issues)
         if self.issues:
             raise UnsupportedOperationError(diagnostic("\n".join(dict.fromkeys(self.issues))))
@@ -458,7 +518,9 @@ class _Recorder:
         different = expected.keys() ^ actual.keys()
         different.update(k for k in expected.keys() & actual.keys() if expected[k] != actual[k])
         if different:
-            raise UntrackedIOError(diagnostic("untracked changes: " + ", ".join(sorted(different))))
+            names = ", ".join(sorted(different))
+            hint = "let native code such as numpy.save write to an io.BytesIO, then save that with open"
+            raise UntrackedIOError(diagnostic(f"untracked changes: {names}; {hint}"))
         return result
 
 
@@ -598,10 +660,13 @@ def _audit_event(rec: _Recorder, event: str, args: tuple[Any, ...]) -> None:
             if _active is not rec:
                 return
             # CPython uses -1 in audit payloads for an omitted dir_fd.
-            path = rec.path(value, None if directory == -1 else directory, call=event)
+            path = rec.path(
+                value, None if directory == -1 else directory, call=event, follow=event not in _ENTRY_EVENTS
+            )
             if path is not None:
-                links = event in ("os.symlink", "os.link")
-                hint = "use ordinary files" if links else "use open or os functions"
+                hint = "use open or os functions"
+                if event in ("os.symlink", "os.link"):
+                    hint = f"use {event} inside run"
                 rec.issues.append(f"{event} outside recorder: {rec.root / path}; {hint}")
                 break
 
@@ -631,7 +696,9 @@ def _payload(value: Any) -> bytes:
 
 _WRITES = ("write", "writev", "pwrite", "pwritev")
 _MOVES = ("read", "readinto", "readv", "preadv", "readall", "lseek", "seek")
-_PATHS = ("open", "mkdir", "rmdir", "remove", "unlink", "rename", "replace")
+_ENTRIES = ("mkdir", "rmdir", "remove", "unlink", "rename", "replace", "link", "symlink")
+_ENTRY_EVENTS = {f"os.{call}" for call in _ENTRIES}
+_PATHS = ("open", *_ENTRIES)
 _TRANSFERS = ("sendfile", "copy_file_range", "splice")
 
 
@@ -640,8 +707,12 @@ def _arguments(call: str, args: tuple[Any, ...], kw: dict[str, Any]) -> tuple[An
     def convert(key: int | str, value: Any) -> Any:
         if key in ("dir_fd", "src_dir_fd", "dst_dir_fd") and value is None:
             return None
-        if call in ("rename", "replace") and key in (0, 1, "src", "dst"):
+        if call in ("rename", "replace", "link", "symlink") and key in (0, 1, "src", "dst"):
             return _name(value)
+        if (call == "symlink" and key in (2, "target_is_directory")) or (
+            call == "link" and key == "follow_symlinks"
+        ):
+            return bool(value)
         if key in (0, "path", "fd"):
             if call in _PATHS:
                 return _name(value)
@@ -674,15 +745,23 @@ def _path_call(
     before: os.stat_result | None,
 ) -> Any:
     rename = call in ("replace", "rename")
-    source = args[0] if args else kw.get("src" if rename else "path")
-    target = (args[1] if len(args) > 1 else kw.get("dst")) if rename else None
-    directory = kw.get("src_dir_fd" if rename else "dir_fd")
-    other = kw.get("dst_dir_fd")
+    pair = rename or call in ("link", "symlink")
+    source = args[0] if args else kw.get("src" if pair else "path")
+    target = (args[1] if len(args) > 1 else kw.get("dst")) if pair else None
+    directory = kw.get("src_dir_fd" if pair else "dir_fd")
+    other = kw.get("dir_fd" if call == "symlink" else "dst_dir_fd")
     flags = (args[1] if len(args) > 1 else kw.get("flags", 0)) if call == "open" else 0
     modifying = f"os.{call}" if call != "open" or flags & _WRITE_FLAGS else None
     pending: list[str] = []
-    src = rec.path(source, directory, call=modifying, pending=pending)
-    dst = rec.path(target, other, call=modifying, pending=pending) if rename else None
+    src = dst = None
+    if call != "symlink":
+        src = rec.path(source, directory, call=modifying, pending=pending, follow=call not in _ENTRIES)
+    if pair:
+        dst = rec.path(target, other, call=modifying, pending=pending, follow=False)
+    if call == "symlink" and dst is not None and not source:
+        raise UnsupportedOperationError("os.symlink: empty target; use a nonempty relative target")
+    if call == "link" and src is not None and (rec.root / src).is_symlink():
+        rec.issues.append(f"os.link: hard link of symlink {src}; link the regular file directly")
     # An unlink can be lost in a power failure. Writes through pre-existing
     # descriptors still matter even after the last name disappears.
     removed = src if call in ("unlink", "remove", "rmdir") else None
@@ -690,7 +769,10 @@ def _path_call(
         removed = dst
     if removed not in rec.nodes:
         removed = None
-    previous = _stat(rec.root / removed) if removed else None
+    try:
+        previous = os.lstat(rec.root / removed) if removed else None
+    except OSError:
+        previous = None
     event = {"replace": "os.rename", "unlink": "os.remove", "open": "open"}.get(call, "os." + call)
     with _expect(rec, event):
         result = original(*args, **kw)
@@ -699,23 +781,37 @@ def _path_call(
         return result
     if (directory is not None or other is not None) and modifying:
         rec.issues.append(f"os.{call} dir_fd: {source} {target or ''}; pass absolute paths")
+    if rename and src and dst and src in rec.nodes and rec.nodes[src] == rec.nodes.get(dst):
+        # POSIX preserves both hard links. Windows can remove the source, or
+        # change only the spelling. A case-insensitive existence test can't tell.
+        try:
+            if (rec.root / src).name in os.listdir((rec.root / src).parent):
+                return result
+        except OSError as exc:
+            rec.issues.append(f"os.{call}: cannot verify source spelling of {src}: {exc}")
+            return result
     if removed:
         if previous is None:
             rec.issues.append(f"os.{call}: cannot identify removed entry {removed}")
         else:
             rec.detached[previous.st_dev, previous.st_ino] = removed
-    if rename:
-        if src is None or dst is None:
+    if pair:
+        if call != "symlink" and (src is None or dst is None):
             rec.issues.append(
                 f"os.{call} crosses root: {source} -> {target}; "
                 "create the temporary file in the same directory"
             )
         else:
             # Query spelling after a case-only rename or replacement.
-            after = rec.path(target, other, call=modifying)
+            after = rec.path(target, other, call=modifying, follow=False)
             if after is None:
                 rec.issues.append(f"os.{call}: lost destination {target}")
+            elif call == "symlink":
+                rec.link(after, symlink=True)
+            elif call == "link":
+                rec.link(after, src=src)
             else:
+                assert src is not None
                 rec.metadata(call, src, after, before=dst)
     elif src is not None:
         if call == "open":
@@ -740,6 +836,11 @@ def _path_step(call: str, original: Callable[..., Any], args: tuple[Any, ...], k
             return _path_call(rec, call, original, args, kw, None)
         name = args[0] if args else kw["path"]
         directory = kw.get("dir_fd")
+        flags = args[1] if len(args) > 1 else kw.get("flags", 0)
+        if flags & getattr(os, "O_PATH", 0) and flags & getattr(os, "O_NOFOLLOW", 0):
+            entry = rec.path(name, directory, call="os.open", follow=False)
+            if entry is not None and (rec.root / entry).is_symlink():
+                rec.issues.append(f"os.open O_PATH|O_NOFOLLOW: {entry}; open the target directly")
         if not (os.name == "nt" and _windows_device(Path(os.fsdecode(name)))):
             before = _stat(name, directory)
             if before is None or stat.S_IFMT(before.st_mode) not in (
@@ -1179,6 +1280,11 @@ def _begin(root: Path, on_op: Callable[[int, Op], None] | None) -> tuple[_Record
             _waiting = owner if busy else None
             if not busy:
                 try:
+                    info = root.lstat()
+                    if reparse(info) or stat.S_ISLNK(info.st_mode):
+                        raise UnsupportedOperationError(
+                            f"symlink or reparse point {root}; use an ordinary root"
+                        )
                     location = _stored(root)
                 except (OSError, ValueError, RuntimeError) as exc:
                     raise UntrackedIOError(diagnostic(f"cannot resolve root {root}: {exc}")) from exc

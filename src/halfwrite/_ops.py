@@ -40,6 +40,27 @@ class Link:
 
 
 @dataclass(frozen=True)
+class HardLink:
+    """Another directory entry for an existing file node."""
+
+    parent: int
+    name: str
+    node: int
+    path: str = field(default="", compare=False)
+    src_path: str = field(default="", compare=False)
+
+
+@dataclass(frozen=True)
+class Symlink:
+    parent: int
+    name: str
+    node: int
+    target: str
+    is_dir: bool
+    path: str = field(default="", compare=False)
+
+
+@dataclass(frozen=True)
 class Unlink:
     parent: int
     name: str
@@ -72,7 +93,8 @@ class SyncAll:
     path: str = field(default="", compare=False)
 
 
-Op = Write | Truncate | SyncFile | Link | Unlink | Rename | SyncDir | SyncAll
+Metadata = Link | HardLink | Symlink | Unlink | Rename
+Op = Write | Truncate | SyncFile | Metadata | SyncDir | SyncAll
 
 
 @dataclass(frozen=True)
@@ -83,8 +105,20 @@ class Recording:
     dirs: dict[int, dict[str, int]]  # directory node -> entries (name -> node); always contains ROOT
     ops: tuple[Op, ...]
     threads: int = field(default=1, compare=False)
+    symlinks: dict[int, tuple[str, bool]] = field(default_factory=dict)
 
 
-# A directory tree as seen after a restart: relative '/' path -> content, or None for a directory.
-# The root itself is not listed.
-Tree = dict[str, bytes | None]
+@dataclass(frozen=True)
+class HardLinkTo:
+    path: str  # lexicographically first full path to the file, which carries its bytes
+
+
+@dataclass(frozen=True)
+class SymlinkTo:
+    target: str
+    is_dir: bool
+
+
+# Relative '/' path -> content, link, or None for a directory. The root itself is not listed.
+Entry = bytes | None | HardLinkTo | SymlinkTo
+Tree = dict[str, Entry]

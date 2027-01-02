@@ -108,7 +108,28 @@ files after the second restart:
 
 - **Pass**: every state was checked. The returned report says how many.
 - **`CrashSafetyError`**: a state broke the check. The report shows the simplest one, or the first one found if there are too many states to check all of them. Its files are kept so you can look at them.
-- **`InconclusiveError`**: halfwrite cannot tell, so the test does not pass. This happens when files were changed in a way it cannot follow (`sqlite3`, C extensions, `ctypes`, subprocesses, links, `mmap`), or when there are too many states. Every recording ends with a comparison of the recorded operations with the real directory, so changes made behind its back are noticed if they leave a trace. A C extension that changes a file and restores it before `run` returns is not.
+- **`InconclusiveError`**: halfwrite cannot tell, so the test does not pass. This happens when files were changed in a way it cannot follow (`sqlite3`, C extensions, `ctypes`, subprocesses, `mmap`), or when there are too many states. Every recording ends with a comparison of the recorded operations with the real directory, so changes made behind its back are noticed if they leave a trace. A C extension that changes a file and restores it before `run` returns is not.
+
+### Links
+
+`os.link` and `os.symlink` are followed, so you can test code that keeps a backup as a hard link, publishes a file with `os.link` so that it never overwrites another one, or switches a `current` symlink to a new version. Two limits keep every state independent of its directory; anything else is an `InconclusiveError`:
+
+- A symlink needs a relative target without `..`, such as `v2` or `versions/v2`.
+- All hard links of a file must be inside the test directory.
+
+On Windows, symlinks need the developer mode or administrator rights.
+
+### numpy and other native code
+
+`numpy.save(path, array)` writes the file in C, where halfwrite cannot see it. Write to memory first:
+
+```python
+buffer = io.BytesIO()
+numpy.save(buffer, array)
+path.write_bytes(buffer.getbuffer())
+```
+
+`numpy.savez`, `pickle`, `json`, `zipfile` and `DataFrame.to_csv` work as they are.
 
 ### Threads and asyncio
 

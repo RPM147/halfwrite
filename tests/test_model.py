@@ -8,10 +8,14 @@ import pytest
 from halfwrite import UntrackedIOError
 from halfwrite._model import CrashState, apply_ops, enumerate_states, kill_sources
 from halfwrite._ops import (
+    HardLink,
+    HardLinkTo,
     Link,
     Op,
     Recording,
     Rename,
+    Symlink,
+    SymlinkTo,
     SyncAll,
     SyncDir,
     SyncFile,
@@ -440,3 +444,112 @@ def test_join_maps_nodes_and_reserves_detached_ids() -> None:
 def test_join_requires_identical_trees(tree: Recording) -> None:
     with pytest.raises(UntrackedIOError, match="different tree"):
         list(kill_sources(_file(), {frozenset({("f", b"")}): tree}))
+
+
+def test_hard_link_changes_the_tree_even_for_equal_content() -> None:
+    rec = Recording(
+        {1: b"x", 2: b"x"},
+        {0: {"f": 1, "g": 2}},
+        (Unlink(0, "g"), HardLink(0, "g", 1)),
+    )
+    assert [s.tree for s in _states(rec)] == [
+        {"f": b"x", "g": b"x"},
+        {"f": b"x"},
+        {"f": b"x", "g": HardLinkTo("f")},
+    ]
+
+
+def test_linked_data_outcomes_and_reappearing_names() -> None:
+    rec = _file(
+        Write(1, 0, b"ab"),
+        HardLink(0, "a", 1),
+        SyncDir(0),
+        Unlink(0, "f"),
+        Write(1, 2, b"cd"),
+    )
+    choices = {b"", b"ab", b"abcd", b"a", b"abc", bytes(2), bytes(4), b"\0\0cd"}
+    trees = _done(rec)
+    assert len(trees) == 2 * len(choices)
+    for data in choices:
+        assert {"a": data, "f": HardLinkTo("a")} in trees
+        assert {"a": data} in trees
+    assert _done(replace(rec, ops=(*rec.ops, SyncFile(1)))) == [
+        {"a": b"abcd"},
+        {"a": b"abcd", "f": HardLinkTo("a")},
+    ]
+
+
+def test_links_only_pinned_by_parent_sync() -> None:
+    rec = _file(
+        Link(0, "d", 2, True),
+        HardLink(2, "g", 1),
+        Symlink(2, "s", 3, "g", False),
+        SyncFile(1),
+        SyncDir(0),
+        initial=b"x",
+    )
+    base = {"d": None, "f": b"x"}
+    linked = {"d": None, "d/g": b"x", "f": HardLinkTo("d/g")}
+    both = {**linked, "d/s": SymlinkTo("g", False)}
+    assert _done(rec) == [both, linked, base]
+    assert _done(replace(rec, ops=(*rec.ops, SyncDir(2)))) == [both]
+
+
+def test_recovery_reserves_invisible_symlinks_and_maps_hard_links() -> None:
+    run = Recording(
+        {7: b"x"},
+        {0: {"dir": 5}, 5: {"a": 7, "b": 7}},
+        (Symlink(5, "gone", 12, "a", False), Unlink(5, "gone")),
+    )
+    recovery = Recording(
+        {2: b"x"},
+        {0: {"dir": 1}, 1: {"a": 2, "b": 2}},
+        (
+            HardLink(1, "c", 2),
+            Symlink(1, "s", 3, "b", False),
+            Link(1, "new", 4, False),
+            HardLink(1, "other", 4),
+            Write(2, 0, b"y"),
+        ),
+    )
+    recordings = {
+        frozenset(apply_ops(run, 0).items()): recovery,
+        frozenset(apply_ops(run, 1).items()): replace(
+            recovery,
+            dirs={0: {"dir": 1}, 1: {"a": 2, "b": 2, "gone": 3}},
+            symlinks={3: ("a", False)},
+            ops=(),
+        ),
+    }
+    (_, joined) = list(kill_sources(run, recordings))[-1]
+    assert joined.ops[2:] == (
+        HardLink(5, "c", 7),
+        Symlink(5, "s", 13, "b", False),
+        Link(5, "new", 14, False),
+        HardLink(5, "other", 14),
+        Write(7, 0, b"y"),
+    )
+    assert any(tree.get("dir/gone") == SymlinkTo("a", False) for tree in _done(joined))
+
+
+@pytest.mark.parametrize(
+    "op,entry",
+    [(HardLink(0, "g", 1), HardLinkTo("f")), (Symlink(0, "g", 2, "f", False), SymlinkTo("f", False))],
+)
+def test_link_publication_previews_precede_unpublished_losses(op: Op, entry: object) -> None:
+    rec = _file(Write(1, 0, b"ab"), op, SyncFile(1), SyncDir(0))
+    result = enumerate_states(rec, models=("kill", "power"), max_states=4, metadata_durable_at_end=False)
+    assert not result.complete
+    assert result.states[-1] == CrashState("power", 2, False, {"f": b"", "g": entry}, {1: "lost"})
+
+
+def test_plain_save_keeps_state_order_and_witnesses() -> None:
+    rec = _file(Write(1, 0, b"x"), Link(0, "d", 2, True), SyncFile(1))
+    assert _states(rec) == [
+        CrashState("kill", 0, False, {"f": b""}, {}),
+        CrashState("kill", 1, False, {"f": b"x"}, {}),
+        CrashState("kill", 2, False, {"f": b"x", "d": None}, {}),
+        CrashState("power", 1, False, {"f": bytes(1)}, {1: "size only"}),
+        CrashState("power", 2, False, {"f": b"", "d": None}, {1: "lost"}),
+        CrashState("power", 2, False, {"f": bytes(1), "d": None}, {1: "size only"}),
+    ]

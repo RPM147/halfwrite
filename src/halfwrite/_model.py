@@ -9,10 +9,16 @@ from typing import Literal
 from ._errors import UntrackedIOError
 from ._ops import (
     ROOT,
+    Entry,
+    HardLink,
+    HardLinkTo,
     Link,
+    Metadata,
     Op,
     Recording,
     Rename,
+    Symlink,
+    SymlinkTo,
     SyncAll,
     SyncDir,
     SyncFile,
@@ -73,6 +79,7 @@ class _Disk:
     def __init__(self, recording: Recording) -> None:
         self.dirs = {node: entries.copy() for node, entries in recording.dirs.items()}
         self.files = recording.files.copy()
+        self.symlinks = recording.symlinks.copy()
         self.durable = recording.files.copy()
         self.pending: dict[int, _Pending] = {}
         self.metadata: list[tuple[int, list[_Undo]]] = []
@@ -94,11 +101,14 @@ class _Disk:
             self.floor = max(self.floor, self.last_change.get(op.node, 0))
         else:
             undo: list[_Undo] = []
-            if isinstance(op, Link):
-                if op.is_dir:
-                    self.dirs[op.node] = {}
-                else:
-                    self.files[op.node] = self.durable[op.node] = b""
+            if isinstance(op, Link | HardLink | Symlink):
+                if isinstance(op, Link):
+                    if op.is_dir:
+                        self.dirs[op.node] = {}
+                    else:
+                        self.files[op.node] = self.durable[op.node] = b""
+                elif isinstance(op, Symlink):
+                    self.symlinks[op.node] = (op.target, op.is_dir)
                 undo.append((op.parent, op.name, None))
                 self.dirs[op.parent][op.name] = op.node
             elif isinstance(op, Unlink):
@@ -118,7 +128,24 @@ class _Disk:
                 self.last_change[parent] = len(self.metadata)
 
     def tree(self) -> Tree:
-        return {path: self.files.get(node) for path, node in _paths(self.dirs).items()}
+        return self.layout_tree(_paths(self.dirs))[0]
+
+    def layout_tree(self, paths: dict[str, int]) -> tuple[Tree, dict[int, str]]:
+        # Preserve traversal order for enumeration. Only the least full path carries data.
+        tree: Tree = {}
+        first: dict[int, str] = {}
+        for path, node in paths.items():
+            if node in self.symlinks:
+                tree[path] = SymlinkTo(*self.symlinks[node])
+            elif node in self.dirs:
+                tree[path] = None
+            else:
+                first[node] = min(path, first.get(node, path))
+                tree[path] = self.files[node]
+        for path, node in paths.items():
+            if node in first and path != first[node]:
+                tree[path] = HardLinkTo(first[node])
+        return tree, first
 
     def layouts(self) -> Iterator[tuple[dict[str, int], dict[int, str]]]:
         lost: dict[int, str] = {}
@@ -147,7 +174,7 @@ def apply_ops(recording: Recording, k: int) -> Tree:
     return disk.tree()
 
 
-TreeKey = frozenset[tuple[str, bytes | None]]
+TreeKey = frozenset[tuple[str, Entry]]
 
 
 def _remap(disk: _Disk, recovery: Recording) -> Iterator[Op]:
@@ -155,12 +182,14 @@ def _remap(disk: _Disk, recovery: Recording) -> Iterator[Op]:
     nodes = {ROOT: ROOT}
     nodes.update({node: paths[path] for path, node in _paths(recovery.dirs).items()})
     # Even invisible nodes can reappear if metadata is lost.
-    highest = max(max(disk.dirs), max(disk.files, default=ROOT))
+    highest = max(max(disk.dirs), max(disk.files, default=ROOT), max(disk.symlinks, default=ROOT))
     for op in recovery.ops:
-        if isinstance(op, Link):
+        if isinstance(op, Link | Symlink):
             highest += 1
             nodes[op.node] = highest
             yield replace(op, node=highest, parent=nodes[op.parent])
+        elif isinstance(op, HardLink):
+            yield replace(op, node=nodes[op.node], parent=nodes[op.parent])
         elif isinstance(op, Unlink):
             yield replace(op, parent=nodes[op.parent])
         elif isinstance(op, Rename):
@@ -319,8 +348,8 @@ def _extremes(
 ) -> Iterator[CrashState]:
     for paths, metadata in disk.layouts():
         eligible = _done(k, done_from, durable, metadata)
-        pending = {path: node for path, node in paths.items() if node in disk.pending}
-        tree = {path: disk.files.get(node) for path, node in paths.items()}
+        tree, names = disk.layout_tree(paths)
+        pending = {node: path for node, path in names.items() if node in disk.pending}
         if not pending:
             if metadata:
                 yield CrashState("power", k, eligible, tree, metadata.copy())
@@ -329,12 +358,12 @@ def _extremes(
         # Every pending file damaged, then each one alone.
         groups = [pending]
         if len(pending) > 1:
-            groups += [{path: node} for path, node in pending.items()]
+            groups += [{node: path} for node, path in pending.items()]
         for group in groups:
             for contents, reason in ((disk.durable, "lost"), (sizes, "size only")):
                 outcome = tree.copy()
                 lost = metadata.copy()
-                for path, node in group.items():
+                for node, path in group.items():
                     outcome[path] = contents[node]
                     for i, op in disk.pending[node]:
                         if reason == "lost" or isinstance(op, Write):
@@ -347,7 +376,7 @@ def _power(
 ) -> Iterator[CrashState]:
     for paths, metadata in disk.layouts():
         eligible = _done(k, done_from, durable, metadata)
-        tree = {path: disk.files.get(node) for path, node in paths.items()}
+        tree, names = disk.layout_tree(paths)
         if single and metadata:
             yield CrashState("power", k, eligible, tree, metadata.copy())
             return
@@ -356,7 +385,7 @@ def _power(
 
         options: dict[int, list[_Variant]] = {}
         remaining = limit
-        for node in dict.fromkeys(paths.values()):
+        for node in names:
             if node in disk.pending:
                 variants = _variants(disk.durable[node], disk.pending[node], remaining)
                 if len(variants) > 1:
@@ -368,11 +397,10 @@ def _power(
         minimum = 1 if single or metadata else 2
         for changes in _combinations(options, minimum, single):
             lost = metadata.copy()
+            outcome = tree.copy()
             for node, variant in changes.items():
                 lost.update(variant.losses(disk.pending[node]))
-            outcome = {
-                path: changes[node].data if node in changes else tree[path] for path, node in paths.items()
-            }
+                outcome[names[node]] = variant.data
             yield CrashState("power", k, eligible, outcome, lost)
 
 
@@ -429,7 +457,7 @@ def enumerate_states(
                         sizes[op.node] = size.ljust(op.offset + len(op.data), b"\0")
                     else:
                         sizes[op.node] = _apply(size, op)
-                if k < first or (k == n or isinstance(op, Link | Unlink | Rename)) != priority:
+                if k < first or (k == n or isinstance(op, Metadata)) != priority:
                     continue
                 # Repeating an identical write/truncate cannot add outcomes here.
                 # Still retain it in pending: losing a later suffix must count it.

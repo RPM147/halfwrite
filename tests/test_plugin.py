@@ -36,6 +36,18 @@ def test_fixture_in_pytest(pytester: pytest.Pytester) -> None:
             crash_safety(run, lambda root: (root / "ready").exists(), setup=setup,
                          recover=repair, models=("kill",))
 
+        def test_links(crash_safety):
+            def publish(root):
+                (root / "alias").hardlink_to(root / "f")
+                (root / "f").unlink()
+
+            def check(root):
+                if (root / "alias").exists() and (root / "f").exists():
+                    assert (root / "alias").samefile(root / "f")
+                assert any(p.read_bytes() == b"old" for p in root.iterdir())
+
+            assert crash_safety(publish, check, setup=setup).states == 3
+
         def test_skip(crash_safety, tmp_path):
             def check(root):
                 if not (root / "f").read_bytes():
@@ -69,7 +81,7 @@ def test_fixture_in_pytest(pytester: pytest.Pytester) -> None:
         """
     )
     result = pytester.runpytest_subprocess("-q", "--tb=long")
-    result.assert_outcomes(passed=3, skipped=1, failed=3)
+    result.assert_outcomes(passed=4, skipped=1, failed=3)
     output = result.stdout.str()
     assert "unexpected empty file" in output and "not durable" in output
     assert "process kill after step" in output and "power loss after step" in output

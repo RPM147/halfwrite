@@ -8,7 +8,24 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ._model import CrashState, apply_ops
-from ._ops import Link, Op, Recording, Rename, SyncDir, SyncFile, Tree, Truncate, Unlink, Write
+from ._ops import (
+    Entry,
+    HardLink,
+    HardLinkTo,
+    Link,
+    Metadata,
+    Op,
+    Recording,
+    Rename,
+    Symlink,
+    SymlinkTo,
+    SyncDir,
+    SyncFile,
+    Tree,
+    Truncate,
+    Unlink,
+    Write,
+)
 
 
 def plain(text: str) -> str:
@@ -27,6 +44,10 @@ def _describe(op: Op) -> str:
     path = op.path or getattr(op, "name", "") or f"node {getattr(op, 'node', '?')}"
     if isinstance(op, Link):
         return f"{'mkdir' if op.is_dir else 'create':8}{path}"
+    if isinstance(op, HardLink):
+        return f"hardlink {path} -> {op.src_path or f'node {op.node}'}"
+    if isinstance(op, Symlink):
+        return f"symlink {path} -> {op.target}"
     if isinstance(op, Rename):
         return f"rename  {op.path or op.src_name} -> {op.dst_path or op.dst_name}"
     if isinstance(op, Unlink):
@@ -46,11 +67,15 @@ def _hint(recording: Recording, state: CrashState, initial: Tree, done_check: bo
     ops = recording.ops[: state.crash_after]
     if state.model == "kill" and len(ops) > first:
         last = ops[-1]
-        if isinstance(last, Truncate) and last.size == 0 and initial.get(last.path):
-            return "write to a temp file and use os.replace instead of truncating in place"
+        if isinstance(last, Truncate) and last.size == 0:
+            before = initial.get(last.path)
+            if isinstance(before, HardLinkTo):
+                before = initial.get(before.path)
+            if isinstance(before, bytes) and before:
+                return "write to a temp file and use os.replace instead of truncating in place"
     # Python cannot sync a directory on Windows.
     if os.name != "nt" and done_check:
-        if any(i > first and isinstance(ops[i - 1], Link | Unlink | Rename) for i in state.lost):
+        if any(i > first and isinstance(ops[i - 1], Metadata) for i in state.lost):
             return "sync the directory after changing its entries"
 
     # Match the renamed node, since the same path may have been reused.
@@ -59,10 +84,12 @@ def _hint(recording: Recording, state: CrashState, initial: Tree, done_check: bo
     for i, op in enumerate(ops, 1):
         if isinstance(op, Write) and i in state.lost:
             writes.add(op.node)
-        elif isinstance(op, Link):
+        elif isinstance(op, Link | HardLink | Symlink):
             dirs[op.parent][op.name] = op.node
-            if op.is_dir:
+            if isinstance(op, Link) and op.is_dir:
                 dirs[op.node] = {}
+            if isinstance(op, HardLink) and i > first and i not in state.lost and op.node in writes:
+                return f"sync {op.src_path or op.name} (flush, then os.fsync) before linking it"
         elif isinstance(op, Unlink):
             del dirs[op.parent][op.name]
         elif isinstance(op, Rename):
@@ -75,20 +102,25 @@ def _hint(recording: Recording, state: CrashState, initial: Tree, done_check: bo
     return ""
 
 
+def _detail(data: Entry) -> str:
+    if data is None:
+        return "directory"
+    if isinstance(data, HardLinkTo):
+        return f"hard link of {plain(data.path)}"
+    if isinstance(data, SymlinkTo):
+        return f"symlink to {plain(data.target)}"
+    return f"{len(data)} bytes"
+
+
 def _files(tree: Tree, initial: Tree) -> list[str]:
     lines = []
     for path in sorted(tree.keys() | initial.keys()):
-        if path not in tree:
-            detail = "missing"
-        elif (data := tree[path]) is None:
-            detail = "directory"
-        else:
-            detail = f"{len(data)} bytes"
+        detail = _detail(tree[path]) if path in tree else "missing"
         before = initial.get(path)
         if before is not None and before != tree.get(path):
-            detail += f" (before: {len(before)} bytes)"
+            detail += f" (before: {_detail(before)})"
         content = tree.get(path)
-        if content and content != before and len(content) <= 64:
+        if isinstance(content, bytes) and content and content != before and len(content) <= 64:
             preview = repr(content[:24])
             detail += "  " + preview + ("..." if len(content) > 24 else "")
         lines.append(f"   {plain(path)}  {detail}")
